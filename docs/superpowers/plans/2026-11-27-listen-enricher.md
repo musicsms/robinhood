@@ -16,7 +16,7 @@
 - **No new third-party dependency.** `llm.get_llm` already exposes `grok-4.6`, `grok-4.5`, and Ollama (`deepseek-r1:32b`) via the same `ChatOpenAI` wrapper.
 - **Default off.** `LISTEN_ENRICHER_ENABLED` defaults to `0`. With it unset, Sprint 1's tests and runtime behaviour are unchanged.
 - **Post text is fenced before the LLM sees it.** The enricher calls `core.security.fence_untrusted` on the post text. Audit log stores sizes only, never prompt or response text.
-- **Fail-open on LLM error.** If every model in the cascade raises/times out, the event dispatches **raw** (no enrichment, `below_threshold=False`); the operator must not lose a hit because the LLM is down.
+- **Fail-open on LLM error (for keyword hits).** If every model in the cascade raises/times out, a keyword-hit event (`match_reasons` non-empty) dispatches **raw** (no enrichment, `below_threshold=False`) so the operator never loses a hit because the LLM is down; sampled non-hits (`match_reasons` empty) are skipped rather than dispatched unverified.
 - **Test for the whole suite passes.** `.venv/bin/python -m unittest discover -s tests -t .` must show no NEW failures vs Sprint 1's baseline (1 pipeline FAIL + 5 pytest-import ERRORs inherited from `main`).
 
 ## Review Focus
@@ -263,12 +263,12 @@ git commit -m "feat(listen): MatchEvent enrichment + below_threshold sink routin
 - `poll_once` signature grows:
   ```
   async def poll_once(conn, entry, *, on_match, enricher=None, threshold=5,
-                      sample_rate=1.0, rng=random.random) -> dict:
+                      sample_rate=0.0, rng=random.random) -> dict:
   ```
 - When `enricher is None`: Sprint 1 behaviour exactly (current tests keep passing).
 - When `enricher is not None`: for each new post, if `match_reasons` is non-empty OR `rng() < sample_rate`, call `await enricher.score(post, entry, reasons)`:
   - on `EnrichmentResult`: attach to event as `event.enrichment = result.to_dict()`, set `event.below_threshold = result.relevance < threshold`;
-  - on `None` (all-fail): leave `event.enrichment = None`, `event.below_threshold = False` (fail-open).
+  - on `None` (all-fail): if `match_reasons` is non-empty, leave `event.enrichment = None`, `event.below_threshold = False` (fail-open); if `match_reasons` is empty, skip dispatch (`continue`).
 - Keyword-filter hit still populates `match_reasons` but no longer gates dispatch; enrichment (or its absence under fail-open) does.
 
 - [ ] **Step 1: Extend failing tests**

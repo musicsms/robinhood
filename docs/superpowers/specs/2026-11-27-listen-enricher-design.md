@@ -36,14 +36,16 @@ message that leads with the score, banks, leak type, and summary.
 2. **Scoped by sampling** so the operator can throttle token cost:
    `LISTEN_ENRICHER_SAMPLE_RATE` is a float in `[0.0, 1.0]` applied per
    non-keyword-hit post. Keyword-hit posts always enrich (`sample_rate=1`
-   implicit). Default `1.0` honours the operator's "enrich everything" ask;
-   anyone can turn it down later without code changes.
+   implicit). Default `0.0` enriches only keyword-filter hits to bound
+   token cost across ~100 channels; set `1.0` to enrich every post.
 3. **Model-cascade fallback**: if the primary model times out or raises,
    fall through a configurable chain. Sprint-2 default:
    `grok-4.6 → grok-4.5 → deepseek-r1:32b` (Ollama). An all-models failure
-   logs the chain's last error, dispatches the event raw (no enrichment),
-   and does **not** apply the threshold — a failed LLM is not evidence
-   against the hit.
+   logs the chain's last error; if `match_reasons` is non-empty, it
+   dispatches the event raw (no enrichment) and does **not** apply the
+   threshold — a failed LLM is not evidence against a keyword hit. If
+   `match_reasons` is empty (a sampled non-hit post), it is skipped rather
+   than flooding sinks with unverified noise.
 4. **Threshold gate**: posts with `relevance < LISTEN_ENRICHER_THRESHOLD`
    (default `5`) are written to `investigations/rejected/listen_reject_<stamp>.json`
    and **not** sent to the WebSocket or Telegram-bot sinks. Posts at or
@@ -161,7 +163,7 @@ User message: a short envelope
 | `LISTEN_ENRICHER_FALLBACK_MODELS` | cascade (CSV) | `grok-4.5,deepseek-r1:32b` |
 | `LISTEN_ENRICHER_THRESHOLD` | dispatch cutoff | `5` |
 | `LISTEN_ENRICHER_TIMEOUT_SEC` | per-model call timeout | `30` |
-| `LISTEN_ENRICHER_SAMPLE_RATE` | non-keyword-hit sampling | `1.0` |
+| `LISTEN_ENRICHER_SAMPLE_RATE` | non-keyword-hit sampling | `0.0` |
 | `LISTEN_ENRICHER_MAX_CONCURRENCY` | asyncio.Semaphore cap | `2` |
 | `LISTEN_ENRICHER_AUDIT_PATH` | audit JSONL | `data/listen/enricher_audit.jsonl` |
 
@@ -175,8 +177,9 @@ User message: a short envelope
 
 On enrichment success it populates `event.enrichment` and
 `event.below_threshold = result.relevance < threshold`. On all-models
-failure `event.enrichment = None`, `event.below_threshold = False`
-(fail-open: do not reject a real hit because the model is down).
+failure `event.enrichment = None`, `event.below_threshold = False`:
+dispatch raw only when `match_reasons` is non-empty (fail-open: do not
+reject a keyword hit because the model is down; skip sampled non-hits).
 
 ### 4.3 Sink routing
 
