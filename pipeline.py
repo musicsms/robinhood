@@ -43,6 +43,7 @@ STATUS_NOTHING_READABLE = "nothing_readable"
 STAGE_ACTIONS = {
     "load_llm": "load the selected LLM",
     "refine": "refine the query",
+    "cti_lookup": "lookup CTI database",
     "search": "search the dark web",
     "filter": "filter the search results",
     "scrape": "scrape the selected pages",
@@ -215,6 +216,28 @@ def run_investigation(cfg: Optional[RobinConfig],
     except Exception as exc:
         raise PipelineError("refine", exc) from exc
 
+    # Stage 2.5 - CTI directory lookup (when hybrid or clearweb)
+    cti_results = []
+    if search_fn is None and search_scope in ("hybrid", "clearweb"):
+        stage("cti_lookup")
+        try:
+            from modules.cti.lookup import search_cti_records
+            inv.cti_records = search_cti_records(query, limit=5)
+            if not inv.cti_records and inv.refined and inv.refined != query:
+                inv.cti_records = search_cti_records(inv.refined, limit=5)
+            for r in inv.cti_records:
+                if r.get("url") and r.get("is_online"):
+                    if search_scope == "clearweb" and is_onion(r["url"]):
+                        continue
+                    cti_results.append({
+                        "title": f"[{r['category'].upper()}] {r['name']} ({r['status']})",
+                        "link": r["url"],
+                        "snippet": f"CTI Directory: {r.get('description') or ''} {r.get('extra_channels') or ''}".strip(),
+                        "source": "cti_directory",
+                    })
+        except Exception as exc:
+            logger.warning("CTI lookup encountered error: %s", exc)
+
     # Stage 3 - search. The `+` encoding lives in the search layer, so this
     # hands over the refined query verbatim.
     stage("search")
@@ -224,30 +247,9 @@ def run_investigation(cfg: Optional[RobinConfig],
             inv.results = list(outcome["results"])
             inv.search_stats = dict(outcome.get("stats") or {})
         else:
-            cti_results = []
             dw_results = []
             cw_results = []
             merged_stats = {}
-
-            # CTI directory lookup
-            if search_scope in ("hybrid", "clearweb"):
-                try:
-                    from modules.cti.lookup import search_cti_records
-                    inv.cti_records = search_cti_records(query, limit=5)
-                    if not inv.cti_records and inv.refined and inv.refined != query:
-                        inv.cti_records = search_cti_records(inv.refined, limit=5)
-                    for r in inv.cti_records:
-                        if r.get("url") and r.get("is_online"):
-                            if search_scope == "clearweb" and is_onion(r["url"]):
-                                continue
-                            cti_results.append({
-                                "title": f"[{r['category'].upper()}] {r['name']} ({r['status']})",
-                                "link": r["url"],
-                                "snippet": f"CTI Directory: {r.get('description') or ''} {r.get('extra_channels') or ''}".strip(),
-                                "source": "cti_directory",
-                            })
-                except Exception as exc:
-                    logger.warning("CTI lookup encountered error: %s", exc)
 
             # Dark Web search
             if search_scope in ("hybrid", "darkweb"):

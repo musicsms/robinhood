@@ -720,6 +720,7 @@ class RobinViewer {
       this.trace.summary = summary;
       this.trace.pivots = pivots;
       this.renderReport(summary, pivots);
+      this.markRemainingStagesSkipped();
       this.setExecutionState((data.data && data.data.status) || "COMPLETED");
       this.resetFormButtons();
       this.fetchRuns();
@@ -754,6 +755,9 @@ class RobinViewer {
       if (t.stage) stagesInTrace.add(t.stage);
     });
     stagesInTrace.forEach((s) => this.setStageState(s, "completed"));
+    if (meta.status && meta.status !== "RUNNING") {
+      this.markRemainingStagesSkipped();
+    }
 
     // Render findings
     this.renderFindings(bundle.findings || []);
@@ -825,7 +829,7 @@ class RobinViewer {
     const card = this.stageCards[stageName];
     if (!card) return;
 
-    card.classList.remove("active", "completed", "error");
+    card.classList.remove("active", "completed", "error", "skipped");
     const badge = card.querySelector(".stage-badge");
 
     if (state === "active") {
@@ -837,7 +841,23 @@ class RobinViewer {
     } else if (state === "error") {
       card.classList.add("error");
       if (badge) badge.textContent = "error";
+    } else if (state === "skipped") {
+      card.classList.add("skipped");
+      if (badge) badge.textContent = "skipped";
     }
+  }
+
+  markRemainingStagesSkipped() {
+    Object.entries(this.stageCards).forEach(([stageName, card]) => {
+      if (
+        card &&
+        !card.classList.contains("completed") &&
+        !card.classList.contains("active") &&
+        !card.classList.contains("error")
+      ) {
+        this.setStageState(stageName, "skipped");
+      }
+    });
   }
 
   jumpToStage(stageName) {
