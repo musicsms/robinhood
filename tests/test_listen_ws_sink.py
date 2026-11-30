@@ -46,6 +46,16 @@ class TestWebSocketBroadcaster(unittest.IsolatedAsyncioTestCase):
         await sink(_event())
         c.send_str.assert_awaited_once()
 
+    async def test_ws_sink_skips_below_threshold_events(self):
+        b = WebSocketBroadcaster()
+        c = mock.AsyncMock()
+        b.register(c)
+        sink = ws_sink(b)
+        ev = _event()
+        ev.below_threshold = True
+        await sink(ev)
+        c.send_str.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

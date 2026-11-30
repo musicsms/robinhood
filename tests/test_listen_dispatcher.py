@@ -69,6 +69,15 @@ class TestInvestigationJSONSink(unittest.IsolatedAsyncioTestCase):
             len(list(self.tmp_path.glob("listen_match_*.json"))), 2
         )
 
+    async def test_investigation_json_sink_routes_below_threshold_to_rejected_subdir(self):
+        sink = investigation_json_sink(self.tmp_path)
+        ev = _event()
+        ev.below_threshold = True
+        await sink(ev)
+        self.assertEqual(list(self.tmp_path.glob("listen_match_*.json")), [])
+        rejected = list((self.tmp_path / "rejected").glob("listen_reject_*.json"))
+        self.assertEqual(len(rejected), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

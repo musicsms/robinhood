@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from modules.listen.events import MatchEvent
 from modules.listen.watchlist import WatchlistEntry, open_db, upsert
@@ -117,6 +118,90 @@ class TestPollWorker(unittest.IsolatedAsyncioTestCase):
             )
             out = await poll_once(conn, _entry(), on_match=sink)
             self.assertEqual(out["error"], "http_429")
+
+
+class TestWorkerWithEnricher(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._orig_scrape = mod.scrape_telegram_channel
+
+    def tearDown(self):
+        mod.scrape_telegram_channel = self._orig_scrape
+
+    async def test_worker_always_enriches_filter_hits_regardless_of_sample_rate(self):
+        from modules.listen.enricher import EnrichmentResult
+
+        with _TmpConn() as conn:
+            upsert(conn, _entry())
+            mod.scrape_telegram_channel = lambda *a, **k: _fake_scrape_result(
+                [{"date": "2026-11-27", "views": "10", "text": "Vietcombank leak"}]
+            )
+            fake_enricher = mock.MagicMock()
+            fake_enricher.score = mock.AsyncMock(
+                return_value=EnrichmentResult(relevance=9, banks_mentioned=["Vietcombank"], leak_type="creds")
+            )
+            seen = []
+
+            async def sink(ev):
+                seen.append(ev)
+
+            out = await poll_once(conn, _entry(), on_match=sink, enricher=fake_enricher, sample_rate=0.0)
+            self.assertEqual(out["matches"], 1)
+            self.assertEqual(seen[0].enrichment["relevance"], 9)
+            self.assertFalse(seen[0].below_threshold)
+
+    async def test_worker_skips_enrichment_when_sample_rate_zero_and_no_filter_hit(self):
+        with _TmpConn() as conn:
+            upsert(conn, _entry())
+            mod.scrape_telegram_channel = lambda *a, **k: _fake_scrape_result(
+                [{"date": "2026-11-27", "views": "10", "text": "unrelated promo post"}]
+            )
+            fake_enricher = mock.MagicMock()
+            fake_enricher.score = mock.AsyncMock()
+            seen = []
+
+            async def sink(ev):
+                seen.append(ev)
+
+            out = await poll_once(conn, _entry(), on_match=sink, enricher=fake_enricher, sample_rate=0.0)
+            self.assertEqual(out["matches"], 0)
+            fake_enricher.score.assert_not_called()
+
+    async def test_worker_marks_below_threshold_when_relevance_under_cutoff(self):
+        from modules.listen.enricher import EnrichmentResult
+
+        with _TmpConn() as conn:
+            upsert(conn, _entry())
+            mod.scrape_telegram_channel = lambda *a, **k: _fake_scrape_result(
+                [{"date": "2026-11-27", "views": "10", "text": "VCB promo"}]
+            )
+            fake_enricher = mock.MagicMock()
+            fake_enricher.score = mock.AsyncMock(return_value=EnrichmentResult(relevance=2))
+            seen = []
+
+            async def sink(ev):
+                seen.append(ev)
+
+            await poll_once(conn, _entry(), on_match=sink, enricher=fake_enricher, threshold=5)
+            self.assertTrue(seen[0].below_threshold)
+
+    async def test_worker_fails_open_for_keyword_hit_and_skips_non_hit_on_none(self):
+        with _TmpConn() as conn:
+            upsert(conn, _entry())
+            mod.scrape_telegram_channel = lambda *a, **k: _fake_scrape_result([
+                {"date": "2026-11-27", "views": "10", "text": "Vietcombank leak"},
+                {"date": "2026-11-27", "views": "10", "text": "unrelated noise"},
+            ])
+            fake_enricher = mock.MagicMock()
+            fake_enricher.score = mock.AsyncMock(return_value=None)
+            seen = []
+
+            async def sink(ev):
+                seen.append(ev)
+
+            out = await poll_once(conn, _entry(), on_match=sink, enricher=fake_enricher, sample_rate=1.0)
+            self.assertEqual(out["matches"], 1)
+            self.assertIsNone(seen[0].enrichment)
+            self.assertFalse(seen[0].below_threshold)
 
 
 if __name__ == "__main__":

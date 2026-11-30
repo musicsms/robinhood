@@ -60,6 +60,14 @@ class TestBotSink(unittest.IsolatedAsyncioTestCase):
                              level="WARNING"):
             await sink(_event())  # must not raise
 
+    async def test_bot_sink_skips_below_threshold_events(self):
+        poster = mock.MagicMock()
+        sink = telegram_bot_sink(token="T", chat_id="C", http_post=poster)
+        ev = _event()
+        ev.below_threshold = True
+        await sink(ev)
+        poster.assert_not_called()
+
 
 class TestFormatMessage(unittest.TestCase):
 
@@ -73,6 +81,18 @@ class TestFormatMessage(unittest.TestCase):
         self.assertIn("@x", msg)
         self.assertIn("bank:vietcombank", msg)
         self.assertIn("https://t.me/s/x", msg)
+
+    def test_format_message_prepends_enrichment_header_when_present(self):
+        ev = _event()
+        ev.enrichment = {
+            "relevance": 9,
+            "banks_mentioned": ["Vietcombank"],
+            "leak_type": "creds",
+            "summary_vi": "Rò rỉ thông tin đăng nhập.",
+        }
+        msg = format_message(ev)
+        self.assertTrue(msg.startswith("Relevance 9/10 - Vietcombank - creds"))
+        self.assertIn("Rò rỉ thông tin đăng nhập.", msg)
 
 
 if __name__ == "__main__":

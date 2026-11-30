@@ -21,15 +21,31 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_MESSAGE_LIMIT = 4096
 MESSAGE_EXCERPT = 1200
+ENRICHED_EXCERPT = 800
 
 
 def format_message(event: MatchEvent) -> str:
     handle = event.target.lstrip("@")
+    enr = event.enrichment if isinstance(event.enrichment, dict) and event.enrichment else None
+    header = ""
+    excerpt_limit = MESSAGE_EXCERPT
+    if enr is not None:
+        banks = ", ".join(enr.get("banks_mentioned") or []) or "no bank"
+        rel = enr.get("relevance", "?")
+        leak_type = enr.get("leak_type") or "none"
+        summary = (enr.get("summary_vi") or "").strip()
+        header = f"Relevance {rel}/10 - {banks} - {leak_type}\n"
+        if summary:
+            header += f"{summary}\n\n"
+        excerpt_limit = ENRICHED_EXCERPT
+
+    reasons_str = ", ".join(event.match_reasons) if event.match_reasons else "enricher"
     body = (
+        f"{header}"
         f"[LISTEN MATCH] {event.watchlist_id} ({event.source_type})\n"
-        f"{', '.join(event.match_reasons)}\n"
+        f"{reasons_str}\n"
         f"{event.target}\n\n"
-        f"{event.post_text[:MESSAGE_EXCERPT]}\n\n"
+        f"{event.post_text[:excerpt_limit]}\n\n"
         f"-> https://t.me/s/{handle}"
     )
     return body[:TELEGRAM_MESSAGE_LIMIT]
@@ -46,6 +62,8 @@ def telegram_bot_sink(
 
     async def _sink(event: MatchEvent) -> None:
         nonlocal warned
+        if event.below_threshold:
+            return
         if not token or not chat_id:
             if not warned:
                 logger.warning(

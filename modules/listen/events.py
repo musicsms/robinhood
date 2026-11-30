@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import List
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -29,6 +29,8 @@ class MatchEvent:
     match_reasons: List[str] = field(default_factory=list)
     event_id: str = field(default_factory=lambda: uuid4().hex)
     timestamp: str = field(default_factory=_now_iso)
+    enrichment: Optional[Dict[str, Any]] = None
+    below_threshold: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

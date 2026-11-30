@@ -56,5 +56,7 @@ def ws_sink(
     broadcaster: WebSocketBroadcaster,
 ) -> Callable[[MatchEvent], Awaitable[None]]:
     async def _sink(event: MatchEvent) -> None:
+        if event.below_threshold:
+            return
         await broadcaster.broadcast(event)
     return _sink

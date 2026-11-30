@@ -19,20 +19,21 @@ from modules.listen.events import MatchEvent
 logger = logging.getLogger(__name__)
 
 FILENAME_PREFIX = "listen_match_"
+REJECTED_PREFIX = "listen_reject_"
 
 
-def _candidate_names():
+def _candidate_names(prefix: str = FILENAME_PREFIX):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    yield f"{FILENAME_PREFIX}{stamp}.json"
+    yield f"{prefix}{stamp}.json"
     n = 1
     while True:
-        yield f"{FILENAME_PREFIX}{stamp}_{n}.json"
+        yield f"{prefix}{stamp}_{n}.json"
         n += 1
 
 
-def _write_new_file(directory: Path, body: str) -> Path:
+def _write_new_file(directory: Path, body: str, prefix: str = FILENAME_PREFIX) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    for name in _candidate_names():
+    for name in _candidate_names(prefix=prefix):
         path = directory / name
         try:
             with path.open("x", encoding="utf-8") as fh:
@@ -48,11 +49,13 @@ def investigation_json_sink(
     directory = Path(investigations_dir)
 
     async def _sink(event: MatchEvent) -> None:
+        target_dir = directory / "rejected" if event.below_threshold else directory
+        prefix = REJECTED_PREFIX if event.below_threshold else FILENAME_PREFIX
         body = json.dumps(event.to_dict(), indent=2, ensure_ascii=False)
         try:
-            _write_new_file(directory, body)
+            _write_new_file(target_dir, body, prefix=prefix)
         except OSError as exc:
             logger.warning("investigation_json_sink: could not write to %s: %s",
-                           directory, exc)
+                           target_dir, exc)
 
     return _sink

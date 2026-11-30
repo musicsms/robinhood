@@ -43,8 +43,12 @@ async def poll_once(
     entry: WatchlistEntry,
     *,
     on_match: OnMatch,
+    enricher: Any = None,
+    threshold: int = 5,
+    sample_rate: float = 0.0,
+    rng: Callable[[], float] = random.random,
 ) -> Dict[str, Any]:
-    """Scrape, dedup, filter, dispatch. Returns a small counters dict."""
+    """Scrape, dedup, filter, optionally enrich, dispatch. Returns counters."""
     loop = asyncio.get_running_loop()
     try:
         result = await loop.run_in_executor(
@@ -73,17 +77,56 @@ async def poll_once(
         new_count += 1
         text = str(post.get("text") or "")
         matched, reasons = match_vn_finance(text)
-        if not matched:
+
+        if enricher is None:
+            if not matched:
+                continue
+            event = MatchEvent(
+                watchlist_id=entry.id,
+                source_type=entry.source_type,
+                target=entry.target,
+                post_date=str(post.get("date") or ""),
+                post_views=str(post.get("views") or ""),
+                post_text=text,
+                match_reasons=reasons,
+            )
+            await on_match(event)
+            match_count += 1
             continue
-        event = MatchEvent(
-            watchlist_id=entry.id,
-            source_type=entry.source_type,
-            target=entry.target,
-            post_date=str(post.get("date") or ""),
-            post_views=str(post.get("views") or ""),
-            post_text=text,
-            match_reasons=reasons,
-        )
+
+        # Enricher enabled: always score keyword hits; sample non-hits.
+        if not matched and rng() >= sample_rate:
+            continue
+
+        post_with_sig = dict(post, _signature=sig)
+        enrichment_res = await enricher.score(post_with_sig, entry, reasons)
+        if enrichment_res is None:
+            # Fail-open for keyword hits; skip sampled non-hits on LLM failure.
+            if not matched:
+                continue
+            event = MatchEvent(
+                watchlist_id=entry.id,
+                source_type=entry.source_type,
+                target=entry.target,
+                post_date=str(post.get("date") or ""),
+                post_views=str(post.get("views") or ""),
+                post_text=text,
+                match_reasons=reasons,
+                enrichment=None,
+                below_threshold=False,
+            )
+        else:
+            event = MatchEvent(
+                watchlist_id=entry.id,
+                source_type=entry.source_type,
+                target=entry.target,
+                post_date=str(post.get("date") or ""),
+                post_views=str(post.get("views") or ""),
+                post_text=text,
+                match_reasons=reasons,
+                enrichment=enrichment_res.to_dict(),
+                below_threshold=enrichment_res.relevance < threshold,
+            )
         await on_match(event)
         match_count += 1
 
@@ -103,6 +146,9 @@ async def poll_loop(
     *,
     stop_event: asyncio.Event,
     initial_jitter_sec: float = 0.0,
+    enricher: Any = None,
+    threshold: int = 5,
+    sample_rate: float = 0.0,
 ) -> None:
     """Run `poll_once` in a loop until `stop_event.set()`. 429 → exp backoff."""
     if initial_jitter_sec > 0 and not stop_event.is_set():
@@ -119,7 +165,14 @@ async def poll_loop(
 
     while not stop_event.is_set():
         try:
-            out = await poll_once(conn, entry, on_match=on_match)
+            out = await poll_once(
+                conn,
+                entry,
+                on_match=on_match,
+                enricher=enricher,
+                threshold=threshold,
+                sample_rate=sample_rate,
+            )
         except Exception as exc:
             logger.warning("poll_loop iteration error for %s: %s", entry.id, exc)
             out = {"error": "exception"}

@@ -97,6 +97,38 @@ async def start_listen(
         )
     )
 
+    # Optional Sprint 2 LLM enricher (off by default).
+    enricher = None
+    threshold = int(os.getenv("LISTEN_ENRICHER_THRESHOLD", "5"))
+    sample_rate = float(os.getenv("LISTEN_ENRICHER_SAMPLE_RATE", "0.0"))
+    if os.getenv("LISTEN_ENRICHER_ENABLED") == "1":
+        from modules.listen.enricher import Enricher
+        from modules.listen.enricher_audit import DEFAULT_AUDIT_PATH, EnricherAudit
+
+        audit_path = _env_path("LISTEN_ENRICHER_AUDIT_PATH", str(DEFAULT_AUDIT_PATH))
+        audit = EnricherAudit(audit_path)
+        primary_model = os.getenv("LISTEN_ENRICHER_MODEL", "grok-4.6")
+        fallback_csv = os.getenv(
+            "LISTEN_ENRICHER_FALLBACK_MODELS", "grok-4.5,deepseek-r1:32b"
+        )
+        fallbacks = [m.strip() for m in fallback_csv.split(",") if m.strip()]
+        timeout_sec = float(os.getenv("LISTEN_ENRICHER_TIMEOUT_SEC", "30"))
+        max_concurrency = int(os.getenv("LISTEN_ENRICHER_MAX_CONCURRENCY", "2"))
+        enricher = Enricher(
+            cfg,
+            model=primary_model,
+            fallback_models=fallbacks,
+            timeout_sec=timeout_sec,
+            max_concurrency=max_concurrency,
+            audit=audit,
+        )
+        logger.info(
+            "listen: enricher enabled (model=%s, threshold=%d, sample_rate=%.2f)",
+            primary_model,
+            threshold,
+            sample_rate,
+        )
+
     # Spawn one poll_loop per enabled entry.
     stop_event = asyncio.Event()
     tasks: List[asyncio.Task] = []
@@ -113,6 +145,9 @@ async def start_listen(
                     dispatcher.dispatch,
                     stop_event=stop_event,
                     initial_jitter_sec=min(float(entry.interval_sec), jitter_cap),
+                    enricher=enricher,
+                    threshold=threshold,
+                    sample_rate=sample_rate,
                 ),
                 name=f"listen-poll-{entry.id}",
             )
