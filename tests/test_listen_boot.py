@@ -38,7 +38,9 @@ class TestStartListen(unittest.IsolatedAsyncioTestCase):
         from config import RobinConfig
         app = web.Application()
         tasks = await start_listen(app, RobinConfig.from_env())
-        self.assertEqual(tasks, [])
+        poll_tasks = [t for t in tasks if t.get_name().startswith("listen-poll-")]
+        self.assertEqual(poll_tasks, [])
+        self.assertEqual([t.get_name() for t in tasks], ["listen-seen-pruner"])
         self.assertTrue(app.on_cleanup)  # cleanup handler registered
         for handler in app.on_cleanup:
             await handler(app)
@@ -59,7 +61,8 @@ class TestStartListen(unittest.IsolatedAsyncioTestCase):
             "modules.listen.boot.poll_loop", side_effect=fake_loop
         ):
             tasks = await start_listen(app, RobinConfig.from_env())
-        self.assertEqual(len(tasks), 1)
+        poll_tasks = [t for t in tasks if t.get_name().startswith("listen-poll-")]
+        self.assertEqual(len(poll_tasks), 1)
         # Cleanup must cancel the task without raising.
         for handler in app.on_cleanup:
             await handler(app)

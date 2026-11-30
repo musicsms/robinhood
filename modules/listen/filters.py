@@ -32,7 +32,11 @@ _PAYMENT_WORDS = (
 )
 _VN_TEXT_WORDS = ("ngan hang", "tai khoan", "the tin dung", "ro ri")
 
-_BANK_RE = re.compile(r"\b(" + "|".join(_BANK_WORDS) + r")\b")
+# Allow bank tokens with an optional 4-digit year suffix like "VCB2024",
+# while still rejecting matches inside hashes or underscore identifiers.
+_BANK_RE = re.compile(
+    r"(?<![a-z0-9_])(" + "|".join(_BANK_WORDS) + r")(?=(?:20\d{2})?(?![a-z0-9_]))"
+)
 _PAYMENT_RE = re.compile(r"\b(" + "|".join(_PAYMENT_WORDS) + r")\b")
 _VN_TEXT_RE = re.compile(r"\b(" + "|".join(_VN_TEXT_WORDS) + r")\b")
 

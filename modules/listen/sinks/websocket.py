@@ -9,6 +9,7 @@ others.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Awaitable, Callable, Set
@@ -19,8 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 class WebSocketBroadcaster:
-    def __init__(self) -> None:
+    def __init__(self, send_timeout: float = 5.0) -> None:
         self._clients: Set = set()
+        self._send_timeout = send_timeout
 
     def register(self, ws) -> None:
         self._clients.add(ws)
@@ -28,17 +30,26 @@ class WebSocketBroadcaster:
     def unregister(self, ws) -> None:
         self._clients.discard(ws)
 
+    async def _send_one(self, ws, payload: str) -> bool:
+        try:
+            await asyncio.wait_for(ws.send_str(payload), timeout=self._send_timeout)
+            return True
+        except Exception as exc:
+            logger.debug("WS client drop on broadcast: %s", exc)
+            return False
+
     async def broadcast(self, event: MatchEvent) -> None:
+        clients = list(self._clients)
+        if not clients:
+            return
         payload = json.dumps(event.to_dict(), ensure_ascii=False)
-        dead = []
-        for ws in list(self._clients):
-            try:
-                await ws.send_str(payload)
-            except Exception as exc:
-                logger.debug("WS client drop on broadcast: %s", exc)
-                dead.append(ws)
-        for ws in dead:
-            self._clients.discard(ws)
+        results = await asyncio.gather(
+            *(self._send_one(ws, payload) for ws in clients),
+            return_exceptions=False,
+        )
+        for ws, ok in zip(clients, results):
+            if not ok:
+                self._clients.discard(ws)
 
 
 def ws_sink(

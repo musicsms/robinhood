@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -23,7 +24,13 @@ from modules.listen.seed import seed_from_deepdarkcti
 from modules.listen.sinks.investigation_json import investigation_json_sink
 from modules.listen.sinks.telegram_bot import telegram_bot_sink
 from modules.listen.sinks.websocket import ws_sink
-from modules.listen.watchlist import list_enabled, load_yaml_seed, open_db, upsert
+from modules.listen.watchlist import (
+    list_enabled,
+    load_yaml_seed,
+    open_db,
+    prune_seen_older_than,
+    upsert,
+)
 from modules.listen.workers.telegram_poll import poll_loop
 
 logger = logging.getLogger(__name__)
@@ -113,6 +120,20 @@ async def start_listen(
 
     logger.info("listen: started %d poll loops", len(tasks))
 
+    retention_days = max(1, int(os.getenv("LISTEN_SEEN_RETENTION_DAYS", "30")))
+    prune_interval = max(60, int(os.getenv("LISTEN_PRUNE_INTERVAL_SEC", "86400")))
+    tasks.append(
+        asyncio.create_task(
+            _prune_loop(
+                conn,
+                stop_event=stop_event,
+                retention_days=retention_days,
+                interval_sec=prune_interval,
+            ),
+            name="listen-seen-pruner",
+        )
+    )
+
     async def _cleanup(_app: web.Application) -> None:
         stop_event.set()
         for t in tasks:
@@ -129,3 +150,25 @@ async def start_listen(
 
     app.on_cleanup.append(_cleanup)
     return tasks
+
+
+async def _prune_loop(
+    conn,
+    *,
+    stop_event: asyncio.Event,
+    retention_days: int = 30,
+    interval_sec: int = 86400,
+) -> None:
+    """Periodically prune old `seen_messages` rows until `stop_event` is set."""
+    while not stop_event.is_set():
+        try:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+            removed = prune_seen_older_than(conn, cutoff)
+            if removed:
+                logger.info("listen: pruned %d old seen_messages rows", removed)
+        except Exception as exc:
+            logger.warning("listen: seen_messages prune failed: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+        except asyncio.TimeoutError:
+            pass
