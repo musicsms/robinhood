@@ -93,13 +93,20 @@ async def start_listen(
     # Spawn one poll_loop per enabled entry.
     stop_event = asyncio.Event()
     tasks: List[asyncio.Task] = []
-    for entry in list_enabled(conn):
-        if entry.source_type != "telegram_web":
-            # Sprint 1 only supports telegram_web; other types land in Sprint 2.
-            continue
+    entries = [e for e in list_enabled(conn) if e.source_type == "telegram_web"]
+    # Spread initial polls across up to 30s when multiple channels are active
+    # so boot doesn't fire a burst of simultaneous requests at t.me/s/.
+    jitter_cap = 30.0 if len(entries) > 1 else 0.0
+    for entry in entries:
         tasks.append(
             asyncio.create_task(
-                poll_loop(conn, entry, dispatcher.dispatch, stop_event=stop_event),
+                poll_loop(
+                    conn,
+                    entry,
+                    dispatcher.dispatch,
+                    stop_event=stop_event,
+                    initial_jitter_sec=min(float(entry.interval_sec), jitter_cap),
+                ),
                 name=f"listen-poll-{entry.id}",
             )
         )

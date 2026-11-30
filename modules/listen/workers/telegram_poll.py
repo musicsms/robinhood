@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import random
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -101,8 +102,17 @@ async def poll_loop(
     on_match: OnMatch,
     *,
     stop_event: asyncio.Event,
+    initial_jitter_sec: float = 0.0,
 ) -> None:
     """Run `poll_once` in a loop until `stop_event.set()`. 429 → exp backoff."""
+    if initial_jitter_sec > 0 and not stop_event.is_set():
+        jitter = random.uniform(0.0, initial_jitter_sec)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=jitter)
+            return
+        except asyncio.TimeoutError:
+            pass
+
     backoff_mult: float = 1.0
     # Cap the effective sleep at one hour.
     max_mult = max(1.0, 3600.0 / max(1, entry.interval_sec))

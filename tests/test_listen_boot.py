@@ -40,6 +40,8 @@ class TestStartListen(unittest.IsolatedAsyncioTestCase):
         tasks = await start_listen(app, RobinConfig.from_env())
         self.assertEqual(tasks, [])
         self.assertTrue(app.on_cleanup)  # cleanup handler registered
+        for handler in app.on_cleanup:
+            await handler(app)
 
     async def test_start_listen_with_one_yaml_entry_launches_one_task(self):
         yaml = self.tmp_path / "one.yaml"
