@@ -224,7 +224,9 @@ def run_investigation(cfg: Optional[RobinConfig],
             inv.results = list(outcome["results"])
             inv.search_stats = dict(outcome.get("stats") or {})
         else:
-            merged_results = []
+            cti_results = []
+            dw_results = []
+            cw_results = []
             merged_stats = {}
 
             # CTI directory lookup
@@ -238,7 +240,7 @@ def run_investigation(cfg: Optional[RobinConfig],
                         if r.get("url") and r.get("is_online"):
                             if search_scope == "clearweb" and is_onion(r["url"]):
                                 continue
-                            merged_results.append({
+                            cti_results.append({
                                 "title": f"[{r['category'].upper()}] {r['name']} ({r['status']})",
                                 "link": r["url"],
                                 "snippet": f"CTI Directory: {r.get('description') or ''} {r.get('extra_channels') or ''}".strip(),
@@ -251,7 +253,7 @@ def run_investigation(cfg: Optional[RobinConfig],
             if search_scope in ("hybrid", "darkweb"):
                 try:
                     outcome = get_search_results_detailed(inv.refined, max_workers=threads)
-                    merged_results.extend(outcome.get("results") or [])
+                    dw_results.extend(outcome.get("results") or [])
                     merged_stats.update(outcome.get("stats") or {})
                 except Exception as exc:
                     if search_scope == "darkweb":
@@ -262,12 +264,20 @@ def run_investigation(cfg: Optional[RobinConfig],
             if search_scope in ("hybrid", "clearweb"):
                 try:
                     from modules.search.clearweb import search_clearweb
-                    cw_results = search_clearweb(inv.refined or query, max_results=max_results)
-                    merged_results.extend(cw_results)
+                    cw_results = search_clearweb(query or inv.refined, max_results=max_results)
                 except Exception as exc:
                     if search_scope == "clearweb":
                         raise
                     logger.warning("Clearweb search error in %s mode: %s", search_scope, exc)
+
+            # Interleave darkweb and clearweb so noisy darkweb links don't
+            # crowd out clearweb before the max_results cap.
+            merged_results = list(cti_results)
+            for idx in range(max(len(dw_results), len(cw_results))):
+                if idx < len(dw_results):
+                    merged_results.append(dw_results[idx])
+                if idx < len(cw_results):
+                    merged_results.append(cw_results[idx])
 
             # Deduplicate by URL
             seen_urls = set()
@@ -291,10 +301,10 @@ def run_investigation(cfg: Optional[RobinConfig],
     if len(inv.results) > max_results:
         inv.results = inv.results[:max_results]
 
-    # Stage 4 - filter
+    # Stage 4 - filter against the user's original query intent
     stage("filter")
     try:
-        inv.filtered = list(filter_results(llm, inv.refined, inv.results,
+        inv.filtered = list(filter_results(llm, query, inv.results,
                                            limit=max_scrape) or [])
     except Exception as exc:
         raise PipelineError("filter", exc) from exc

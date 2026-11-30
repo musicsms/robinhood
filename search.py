@@ -311,6 +311,51 @@ def _cap_per_host(results, per_host_limit):
     return kept
 
 
+_STOP_TERMS = frozenset({"the", "and", "for", "with", "from", "that", "this", "http", "https"})
+
+
+def _extract_query_terms(query):
+    """Extract lowercase search terms (>= 2 chars) for lightweight relevance ranking."""
+    tokens = re.findall(r"[a-z0-9]{2,}", (query or "").lower())
+    seen = set()
+    terms = []
+    for tok in tokens:
+        if tok not in _STOP_TERMS and tok not in seen:
+            seen.add(tok)
+            terms.append(tok)
+    return terms
+
+
+def _score_result_relevance(result, phrase, terms):
+    """Score a search result by keyword overlap in title and URL path."""
+    if not terms:
+        return 0
+    title = (result.get("title") or "").lower()
+    link = unquote(result.get("link") or "").lower()
+    score = 0
+    if phrase and len(phrase) >= 3 and phrase in title:
+        score += 5
+    for term in terms:
+        if term in title:
+            score += 2
+        if term in link:
+            score += 1
+    return score
+
+
+def _rank_by_relevance(results, query):
+    """Stably sort results by keyword match score descending."""
+    phrase = re.sub(r"\s+", " ", (query or "").strip().lower())
+    terms = _extract_query_terms(query)
+    if not terms:
+        return list(results)
+    return sorted(
+        results,
+        key=lambda r: _score_result_relevance(r, phrase, terms),
+        reverse=True,
+    )
+
+
 def encode_query(refined_query):
     """Make a refined query safe to drop into an engine's URL template.
 
@@ -347,7 +392,8 @@ def get_search_results_detailed(refined_query, max_workers=5, per_host_limit=Non
     clean = [dict(result, title=_trim_title(result["title"]))
              for result in raw if not is_abuse_material(result)]
     deduped = _deduplicate(clean)
-    kept = _cap_per_host(deduped, limit)
+    ranked = _rank_by_relevance(deduped, refined_query)
+    kept = _cap_per_host(ranked, limit)
     engines = [record for _, record in sorted(records, key=lambda pair: pair[0])]
 
     def count(status):

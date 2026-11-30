@@ -267,5 +267,21 @@ class SearchEngineTimeouts(unittest.TestCase):
         self.assertIn("slow", {r["title"] for r in found})
 
 
+class RelevanceRanking(unittest.TestCase):
+    """Keyword-matching results rank ahead of unrelated sidebar/nav links."""
+
+    def test_relevant_results_sort_before_noise_and_survive_per_host_cap(self):
+        noise = [
+            {"title": "Popular Market", "link": "http://samehost00000001.onion/nav1"},
+            {"title": "Buy Cardz", "link": "http://samehost00000001.onion/nav2"},
+            {"title": "Escrow Rules", "link": "http://samehost00000001.onion/nav3"},
+            {"title": "Vietcombank Leak 2026", "link": "http://samehost00000001.onion/threads/vcb"},
+        ]
+        with mock.patch.object(search, "fetch_search_results_detailed", engine_records([noise])):
+            found = search.get_search_results_detailed("vietcombank", max_workers=2, per_host_limit=2)["results"]
+        self.assertEqual(found[0]["title"], "Vietcombank Leak 2026")
+        self.assertEqual(len(found), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

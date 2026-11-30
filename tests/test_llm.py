@@ -256,6 +256,18 @@ class ReasoningResponses(unittest.TestCase):
                 self.assertEqual(llm.suggest_pivots(self.model('["analyst@example.com"]', blocks),
                                                    "acme", content), ["analyst@example.com"])
 
+    def test_generate_final_string_preserves_onion_path_and_snippet(self):
+        items = [
+            {
+                "title": "Vietcombank thread",
+                "link": "http://example0000000001.onion/threads/vietcombank-leak",
+                "snippet": "Customer database sample posted",
+            }
+        ]
+        rendered = llm._generate_final_string(items)
+        self.assertIn("/threads/vietcombank-leak", rendered)
+        self.assertIn("Customer database sample posted", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

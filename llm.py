@@ -274,7 +274,7 @@ def _fenced_result_list(results, truncate=False):
 
 
 def _generate_final_string(results, truncate=False):
-    """The search results as numbered `N. link - title` lines for the model."""
+    """The search results as numbered `N. link - title [| snippet]` lines for the model."""
 
     if truncate:
         max_title_length = TRUNCATED_TITLE_CHARS
@@ -283,9 +283,15 @@ def _generate_final_string(results, truncate=False):
 
     final_str = []
     for i, res in enumerate(results):
-        # Cut the link after .onion for display.
-        truncated_link = re.sub(r"(?<=\.onion).*", "", res["link"])
-        title = _sanitize_title(res["title"])
+        raw_link = res.get("link") or ""
+        # Keep up to 80 chars of path after .onion so URL context survives.
+        m_onion = re.search(r"^(https?://[^/]*\.onion)(.*)$", raw_link, re.I)
+        if m_onion:
+            truncated_link = m_onion.group(1) + m_onion.group(2)[:80]
+        else:
+            truncated_link = raw_link[:120]
+        title = _sanitize_title(res.get("title") or "")
+        snippet = "" if truncate else _sanitize_title(res.get("snippet") or "")[:160]
         if truncated_link == "" and title == "":
             continue
 
@@ -301,7 +307,10 @@ def _generate_final_string(results, truncate=False):
                 else truncated_link
             )
 
-        final_str.append(f"{i+1}. {truncated_link} - {title}")
+        line = f"{i+1}. {truncated_link} - {title}"
+        if snippet:
+            line += f" | {snippet}"
+        final_str.append(line)
 
     return "\n".join(s for s in final_str)
 
