@@ -20,7 +20,7 @@ from aiohttp import web
 
 from config import RobinConfig
 from modules.listen.dispatcher import Dispatcher
-from modules.listen.seed import seed_from_deepdarkcti
+from modules.listen.seed import seed_forums_from_deepdarkcti, seed_from_deepdarkcti
 from modules.listen.sinks.investigation_json import investigation_json_sink
 from modules.listen.sinks.telegram_bot import telegram_bot_sink
 from modules.listen.sinks.websocket import ws_sink
@@ -31,13 +31,16 @@ from modules.listen.watchlist import (
     prune_seen_older_than,
     upsert,
 )
+from modules.listen.workers.onion_poll import poll_loop as onion_poll_loop
 from modules.listen.workers.telegram_poll import poll_loop
+from modules.listen.workers.telethon_worker import run_telethon_listener
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = "data/listen/watchlist.db"
 DEFAULT_YAML_PATH = "config/watchlist.yaml"
 DEFAULT_INFOSTEALER_PATH = "data/deepdarkCTI/telegram_infostealer.md"
+DEFAULT_FORUM_PATH = "data/deepdarkCTI/forum.md"
 
 
 def _env_path(name: str, default: str) -> Path:
@@ -79,6 +82,18 @@ async def start_listen(
     else:
         logger.info("listen: infostealer mirror not present at %s; skipping",
                     infostealer_path)
+
+    # deepdarkCTI forum seed (opt-in via LISTEN_SEED_FORUMS_ENABLED=1).
+    forum_path = _env_path("LISTEN_SEED_FORUM_PATH", DEFAULT_FORUM_PATH)
+    if os.getenv("LISTEN_SEED_FORUMS_ENABLED") == "1" and forum_path.exists():
+        try:
+            inserted_forums = seed_forums_from_deepdarkcti(
+                conn, forum_path, tags=["forum"]
+            )
+            if inserted_forums:
+                logger.info("listen: seeded %d new online onion forums", inserted_forums)
+        except Exception as exc:
+            logger.warning("listen: forum seed failed: %s", exc)
 
     # Build the dispatcher.
     dispatcher = Dispatcher()
@@ -129,14 +144,16 @@ async def start_listen(
             sample_rate,
         )
 
-    # Spawn one poll_loop per enabled entry.
+    # Spawn poll loops per enabled entry (`telegram_web`, `onion`) + optional Telethon.
     stop_event = asyncio.Event()
     tasks: List[asyncio.Task] = []
-    entries = [e for e in list_enabled(conn) if e.source_type == "telegram_web"]
-    # Spread initial polls across up to 30s when multiple channels are active
-    # so boot doesn't fire a burst of simultaneous requests at t.me/s/.
-    jitter_cap = 30.0 if len(entries) > 1 else 0.0
-    for entry in entries:
+    all_enabled = list_enabled(conn)
+    tg_entries = [e for e in all_enabled if e.source_type == "telegram_web"]
+    onion_entries = [e for e in all_enabled if e.source_type == "onion"]
+    telethon_entries = [e for e in all_enabled if e.source_type == "telethon"]
+
+    jitter_cap = 30.0 if len(tg_entries) > 1 else 0.0
+    for entry in tg_entries:
         tasks.append(
             asyncio.create_task(
                 poll_loop(
@@ -150,6 +167,40 @@ async def start_listen(
                     sample_rate=sample_rate,
                 ),
                 name=f"listen-poll-{entry.id}",
+            )
+        )
+
+    onion_jitter = 30.0 if len(onion_entries) > 1 else 0.0
+    for entry in onion_entries:
+        tasks.append(
+            asyncio.create_task(
+                onion_poll_loop(
+                    conn,
+                    entry,
+                    dispatcher.dispatch,
+                    stop_event=stop_event,
+                    initial_jitter_sec=min(float(entry.interval_sec), onion_jitter),
+                    enricher=enricher,
+                    threshold=threshold,
+                    sample_rate=sample_rate,
+                ),
+                name=f"listen-onion-{entry.id}",
+            )
+        )
+
+    if telethon_entries:
+        tasks.append(
+            asyncio.create_task(
+                run_telethon_listener(
+                    conn,
+                    telethon_entries,
+                    dispatcher.dispatch,
+                    stop_event=stop_event,
+                    enricher=enricher,
+                    threshold=threshold,
+                    sample_rate=sample_rate,
+                ),
+                name="listen-telethon",
             )
         )
 

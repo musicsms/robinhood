@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -24,6 +25,7 @@ ACTIVE_COLLECTORS_KEY = web.AppKey("active_collectors", dict)
 ACTIVE_TASKS_KEY = web.AppKey("active_tasks", dict)
 ROBIN_CONFIG_HOLDER_KEY = web.AppKey("robin_config_holder", dict)
 LISTEN_BROADCASTER_KEY = web.AppKey("listen_broadcaster", WebSocketBroadcaster)
+LISTEN_DB_CONN_KEY = web.AppKey("listen_db_conn", object)
 
 
 def _robin_cfg(app: web.Application) -> RobinConfig:
@@ -498,6 +500,147 @@ async def handle_listen_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+def _get_listen_db(app: web.Application):
+    """Return the shared Listen Mode SQLite connection, opening it lazily."""
+    holder = app[LISTEN_DB_CONN_KEY]
+    if holder["conn"] is not None:
+        return holder["conn"]
+    from modules.listen.watchlist import open_db
+
+    db_path = Path(os.getenv("LISTEN_WATCHLIST_DB_PATH", "data/listen/watchlist.db"))
+    conn = open_db(db_path)
+    holder["conn"] = conn
+    return conn
+
+
+async def handle_listen_page(request: web.Request) -> web.Response:
+    """Serve the Listen Mode Web Console page."""
+    listen_html = STATIC_DIR / "listen.html"
+    if not listen_html.exists():
+        return web.Response(text="Listen UI not found", status=404)
+    return web.FileResponse(listen_html)
+
+
+async def handle_get_listen_watchlist(request: web.Request) -> web.Response:
+    from modules.listen.watchlist import list_all, to_dict
+
+    conn = _get_listen_db(request.app)
+    entries = [to_dict(e) for e in list_all(conn)]
+    return web.json_response({"entries": entries})
+
+
+async def handle_post_listen_watchlist(request: web.Request) -> web.Response:
+    from modules.listen.watchlist import WatchlistEntry, get_entry, to_dict, upsert
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Expected JSON object"}, status=400)
+
+    entry_id = str(data.get("id") or "").strip()
+    source_type = str(data.get("source_type") or "telegram_web").strip()
+    target = str(data.get("target") or "").strip()
+    if not entry_id or not target:
+        return web.json_response({"error": "'id' and 'target' are required"}, status=400)
+    if source_type not in ("telegram_web", "telethon", "onion"):
+        return web.json_response({"error": "Unsupported source_type"}, status=400)
+
+    try:
+        interval_sec = max(15, int(data.get("interval_sec", 60)))
+    except (TypeError, ValueError):
+        return web.json_response({"error": "Invalid interval_sec"}, status=400)
+
+    raw_tags = data.get("tags") or []
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    elif isinstance(raw_tags, list):
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        tags = []
+
+    conn = _get_listen_db(request.app)
+    entry = WatchlistEntry(
+        id=entry_id,
+        source_type=source_type,
+        target=target,
+        interval_sec=interval_sec,
+        enabled=bool(data.get("enabled", True)),
+        seed_from=data.get("seed_from"),
+        tags=tags,
+    )
+    upsert(conn, entry)
+    saved = get_entry(conn, entry_id)
+    return web.json_response({"entry": to_dict(saved)}, status=201)
+
+
+async def handle_patch_listen_watchlist(request: web.Request) -> web.Response:
+    from modules.listen.watchlist import get_entry, set_enabled, to_dict, upsert
+
+    entry_id = request.match_info["entry_id"]
+    conn = _get_listen_db(request.app)
+    existing = get_entry(conn, entry_id)
+    if existing is None:
+        return web.json_response({"error": "Watchlist entry not found"}, status=404)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"error": "Expected JSON object"}, status=400)
+
+    if "enabled" in data and len(data) == 1:
+        set_enabled(conn, entry_id, bool(data["enabled"]))
+    else:
+        if "enabled" in data:
+            existing.enabled = bool(data["enabled"])
+        if "interval_sec" in data:
+            try:
+                existing.interval_sec = max(15, int(data["interval_sec"]))
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid interval_sec"}, status=400)
+        if "tags" in data and isinstance(data["tags"], list):
+            existing.tags = [str(t).strip() for t in data["tags"] if str(t).strip()]
+        upsert(conn, existing)
+
+    updated = get_entry(conn, entry_id)
+    return web.json_response({"entry": to_dict(updated)})
+
+
+async def handle_delete_listen_watchlist(request: web.Request) -> web.Response:
+    from modules.listen.watchlist import delete_entry
+
+    entry_id = request.match_info["entry_id"]
+    conn = _get_listen_db(request.app)
+    if not delete_entry(conn, entry_id):
+        return web.json_response({"error": "Watchlist entry not found"}, status=404)
+    return web.json_response({"deleted": entry_id})
+
+
+async def handle_get_listen_events(request: web.Request) -> web.Response:
+    inv_dir = _inv_dir(request.app)
+    include_rejected = request.query.get("include_rejected") == "1"
+    try:
+        limit = max(1, min(200, int(request.query.get("limit", "50"))))
+    except ValueError:
+        limit = 50
+
+    paths = list(inv_dir.glob("listen_match_*.json"))
+    if include_rejected and (inv_dir / "rejected").is_dir():
+        paths.extend((inv_dir / "rejected").glob("listen_reject_*.json"))
+    paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    events = []
+    for p in paths[:limit]:
+        try:
+            events.append(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    return web.json_response({"events": events})
+
+
 async def handle_ws_live(request: web.Request) -> web.WebSocketResponse:
     """WebSocket streaming live collector events to connected browser clients."""
     ws = web.WebSocketResponse()
@@ -576,6 +719,7 @@ def create_viewer_app(investigations_dir: Optional[Path] = None) -> web.Applicat
     app[ACTIVE_TASKS_KEY] = {}
     app[ROBIN_CONFIG_HOLDER_KEY] = {"cfg": get_config()}
     app[LISTEN_BROADCASTER_KEY] = WebSocketBroadcaster()
+    app[LISTEN_DB_CONN_KEY] = {"conn": None}
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -591,6 +735,14 @@ def create_viewer_app(investigations_dir: Optional[Path] = None) -> web.Applicat
     app.router.add_post("/api/followup", handle_followup)
     app.router.add_get("/ws/live", handle_ws_live)
     app.router.add_get("/ws/listen", handle_listen_ws)
+    app.router.add_get("/listen", handle_listen_page)
+    app.router.add_get("/listen/watchlist", handle_listen_page)
+    app.router.add_get("/listen/feed", handle_listen_page)
+    app.router.add_get("/api/listen/watchlist", handle_get_listen_watchlist)
+    app.router.add_post("/api/listen/watchlist", handle_post_listen_watchlist)
+    app.router.add_patch("/api/listen/watchlist/{entry_id}", handle_patch_listen_watchlist)
+    app.router.add_delete("/api/listen/watchlist/{entry_id}", handle_delete_listen_watchlist)
+    app.router.add_get("/api/listen/events", handle_get_listen_events)
 
     # Static assets
     app.router.add_static("/static/", path=STATIC_DIR, name="static")
@@ -603,6 +755,14 @@ def create_viewer_app(investigations_dir: Optional[Path] = None) -> web.Applicat
         for task in list(_active_tasks(app).values()):
             if not task.done():
                 task.cancel()
+
+        holder = app.get(LISTEN_DB_CONN_KEY)
+        if holder and holder.get("conn") is not None:
+            try:
+                holder["conn"].close()
+            except Exception:
+                pass
+            holder["conn"] = None
 
     app.on_shutdown.append(on_shutdown)
     return app

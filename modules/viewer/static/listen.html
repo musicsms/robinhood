@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Robin-CTI // Listen Mode Console</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    .listen-grid { display: grid; grid-template-columns: 420px 1fr; gap: 16px; padding: 16px; height: calc(100vh - 64px); overflow: hidden; }
+    .listen-panel { background: var(--bg-card, #141923); border: 1px solid var(--border-color, #242c3d); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; }
+    .listen-panel-header { padding: 12px 16px; border-bottom: 1px solid var(--border-color, #242c3d); display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+    .listen-scroll { padding: 12px 16px; overflow-y: auto; flex: 1; }
+    .listen-form { display: grid; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border-color, #242c3d); }
+    .listen-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .listen-input { width: 100%; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-color, #2c3548); background: #0d1117; color: #e6edf3; font-size: 13px; }
+    .wl-item { padding: 8px 10px; border: 1px solid var(--border-color, #242c3d); border-radius: 8px; margin-bottom: 8px; background: #0e131b; font-size: 13px; }
+    .wl-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .wl-meta { font-size: 11px; color: #8b949e; margin-top: 4px; word-break: break-word; }
+    .ev-card { padding: 12px; border: 1px solid var(--border-color, #242c3d); border-radius: 8px; margin-bottom: 10px; background: #0e131b; }
+    .ev-card.rejected { border-left: 3px solid #f85149; opacity: 0.78; }
+    .ev-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+    .ev-score { padding: 2px 8px; border-radius: 999px; background: #1f6feb33; color: #79c0ff; font-weight: 600; }
+    .ev-summary { font-size: 13px; color: #d2a8ff; margin-bottom: 6px; }
+    .ev-text { font-size: 12px; color: #c9d1d9; white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow-y: auto; background: #090d13; padding: 8px; border-radius: 6px; }
+    .btn-sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; border: 1px solid #30363d; background: #21262d; color: #e6edf3; cursor: pointer; }
+    .btn-sm.danger { border-color: #f8514966; color: #f85149; }
+    @media (max-width: 960px) { .listen-grid { grid-template-columns: 1fr; height: auto; overflow: auto; } }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <div class="brand">
+        <span class="logo-badge">ROBIN-CTI</span>
+        <span class="header-title">Listen Mode Console</span>
+        <span class="pill" id="ws-listen-status">WS: Connecting...</span>
+      </div>
+      <div class="header-actions">
+        <label style="font-size:12px;display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="chk-include-rejected"> Show rejected
+        </label>
+        <a href="/" class="btn-sm" style="text-decoration:none;">← Investigations</a>
+      </div>
+    </header>
+
+    <main class="listen-grid">
+      <section class="listen-panel">
+        <div class="listen-panel-header">
+          <span>Watchlist (<span id="wl-count">0</span>)</span>
+          <button id="btn-refresh-wl" class="btn-sm">Refresh</button>
+        </div>
+        <form id="wl-add-form" class="listen-form">
+          <div class="listen-form-row">
+            <input id="wl-id" class="listen-input" placeholder="ID (e.g. tg-vcb)" required>
+            <select id="wl-source" class="listen-input">
+              <option value="telegram_web">telegram_web</option>
+              <option value="telethon">telethon</option>
+              <option value="onion">onion</option>
+            </select>
+          </div>
+          <input id="wl-target" class="listen-input" placeholder="Target (@channel or http://...onion)" required>
+          <div class="listen-form-row">
+            <input id="wl-interval" class="listen-input" type="number" min="15" value="60" placeholder="Interval (sec)">
+            <input id="wl-tags" class="listen-input" placeholder="Tags (csv, e.g. bank,vn)">
+          </div>
+          <button type="submit" class="btn-primary">Add Watchlist Target</button>
+        </form>
+        <div id="wl-list" class="listen-scroll"></div>
+      </section>
+
+      <section class="listen-panel">
+        <div class="listen-panel-header">
+          <span>Live Match Feed (<span id="ev-count">0</span>)</span>
+          <button id="btn-refresh-ev" class="btn-sm">Refresh</button>
+        </div>
+        <div id="ev-feed" class="listen-scroll"></div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/listen.js"></script>
+</body>
+</html>

@@ -137,6 +137,31 @@ def list_enabled(conn: sqlite3.Connection) -> List[WatchlistEntry]:
     return [_row_to_entry(r) for r in rows]
 
 
+def list_all(conn: sqlite3.Connection) -> List[WatchlistEntry]:
+    rows = conn.execute("SELECT * FROM watchlist ORDER BY id").fetchall()
+    return [_row_to_entry(r) for r in rows]
+
+
+def get_entry(conn: sqlite3.Connection, watchlist_id: str) -> Optional[WatchlistEntry]:
+    row = conn.execute(
+        "SELECT * FROM watchlist WHERE id = ?", (watchlist_id,)
+    ).fetchone()
+    return _row_to_entry(row) if row is not None else None
+
+
+def delete_entry(conn: sqlite3.Connection, watchlist_id: str) -> bool:
+    cur = conn.execute("DELETE FROM watchlist WHERE id = ?", (watchlist_id,))
+    return cur.rowcount > 0
+
+
+def set_enabled(conn: sqlite3.Connection, watchlist_id: str, enabled: bool) -> bool:
+    cur = conn.execute(
+        "UPDATE watchlist SET enabled = ? WHERE id = ?",
+        (1 if enabled else 0, watchlist_id),
+    )
+    return cur.rowcount > 0
+
+
 def record_poll(
     conn: sqlite3.Connection,
     watchlist_id: str,
