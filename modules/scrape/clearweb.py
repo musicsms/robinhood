@@ -194,6 +194,7 @@ def scrape_clearweb_multiple(
     urls_data: List[Union[str, Dict]],
     max_workers: int = 5,
     max_return_chars: Optional[int] = None,
+    on_item: Optional[Callable[[Dict], None]] = None,
 ) -> List[Dict]:
     """Scrape multiple Clear Web pages concurrently."""
     if not urls_data:
@@ -216,13 +217,22 @@ def scrape_clearweb_multiple(
             try:
                 res = future.result()
                 results.append(res)
+                if on_item is not None:
+                    try:
+                        on_item(res)
+                    except Exception:
+                        pass
             except Exception as e:
                 u = future_map[future]
                 url, title = _normalize_url_data(u)
-                results.append(
-                    make_scrape_record(
-                        STATUS_ERROR, title, detail=f"scrape exception: {e}", url=url
-                    )
+                rec = make_scrape_record(
+                    STATUS_ERROR, title, detail=f"scrape exception: {e}", url=url
                 )
+                results.append(rec)
+                if on_item is not None:
+                    try:
+                        on_item(rec)
+                    except Exception:
+                        pass
 
     return results

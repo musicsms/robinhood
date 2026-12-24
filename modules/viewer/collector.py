@@ -92,12 +92,20 @@ class InvestigationCollector:
 
         if investigation.results and not self.findings:
             for src in investigation.results:
-                self.findings.append({
+                finding = {
                     "title": src.get("title", ""),
                     "link": src.get("link", ""),
                     "snippet": src.get("snippet", ""),
                     "source": src.get("source", self.metadata.search_scope),
-                })
+                    "engine": src.get("engine", ""),
+                    "published_at": src.get("published_at", ""),
+                }
+                self.findings.append(finding)
+                self.dispatch(TraceEvent(
+                    event_type=EventType.FINDING,
+                    stage=stage,
+                    data={"finding": finding},
+                ))
 
         turn = TraceTurn(
             turn_idx=self._current_turn_idx,

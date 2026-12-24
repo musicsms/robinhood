@@ -285,11 +285,14 @@ def run_investigation(cfg: Optional[RobinConfig],
             # Dark Web search
             if search_scope in ("hybrid", "darkweb"):
                 dw_queries = inv.query_variants[:2] if inv.query_variants else [inv.refined]
-                for dw_q in dw_queries:
+                for idx_q, dw_q in enumerate(dw_queries, 1):
+                    progress(f"[Dark Web {idx_q}/{len(dw_queries)}] Searching: '{dw_q}'...")
                     try:
                         outcome = get_search_results_detailed(dw_q, max_workers=threads)
-                        dw_results.extend(outcome.get("results") or [])
+                        hits = outcome.get("results") or []
+                        dw_results.extend(hits)
                         merged_stats.update(outcome.get("stats") or {})
+                        progress(f"[Dark Web {idx_q}/{len(dw_queries)}] Found {len(hits)} results for '{dw_q}'")
                     except Exception as exc:
                         if search_scope == "darkweb" and dw_q == dw_queries[0]:
                             raise
@@ -300,12 +303,13 @@ def run_investigation(cfg: Optional[RobinConfig],
                 cw_queries = list(inv.query_variants or [])
                 if query and query.lower() not in {q.lower() for q in cw_queries}:
                     cw_queries.insert(0, query)
-                for cw_q in cw_queries:
+                for idx_q, cw_q in enumerate(cw_queries, 1):
+                    progress(f"[Clear Web {idx_q}/{len(cw_queries)}] Searching ({time_range}): '{cw_q}'...")
                     try:
                         from modules.search.clearweb import search_clearweb
-                        cw_results.extend(
-                            search_clearweb(cw_q, max_results=max_results, time_range=time_range)
-                        )
+                        hits = search_clearweb(cw_q, max_results=max_results, time_range=time_range)
+                        cw_results.extend(hits)
+                        progress(f"[Clear Web {idx_q}/{len(cw_queries)}] Found {len(hits)} results for '{cw_q}'")
                     except Exception as exc:
                         if search_scope == "clearweb" and cw_q == cw_queries[0] and not cw_results:
                             raise
@@ -331,6 +335,7 @@ def run_investigation(cfg: Optional[RobinConfig],
 
             inv.results = deduped
             inv.search_stats = merged_stats
+            progress(f"Search complete: {len(inv.results)} unique candidate URLs collected")
     except Exception as exc:
         raise PipelineError("search", exc) from exc
 
@@ -370,6 +375,7 @@ def run_investigation(cfg: Optional[RobinConfig],
 
     if len(inv.filtered) > max_scrape:
         inv.filtered = inv.filtered[:max_scrape]
+    progress(f"Selected {len(inv.filtered)}/{len(inv.results)} relevant pages to scrape")
 
     # Stage 5 - scrape
     stage("scrape")
@@ -383,12 +389,27 @@ def run_investigation(cfg: Optional[RobinConfig],
 
             scraped_pages = {}
             if onion_items:
-                scraped_pages.update(
-                    scrape_multiple(onion_items, max_workers=threads, max_return_chars=content_chars) or {}
-                )
+                progress(f"Scraping {len(onion_items)} onion page(s) via Tor...")
+                onion_res = scrape_multiple(onion_items, max_workers=threads, max_return_chars=content_chars) or {}
+                scraped_pages.update(onion_res)
+                progress(f"Scraped {len(onion_res)}/{len(onion_items)} onion page(s) successfully")
             if clear_items:
                 from modules.scrape.clearweb import scrape_clearweb_multiple
-                c_recs = scrape_clearweb_multiple(clear_items, max_workers=threads, max_return_chars=content_chars)
+                cw_done = {"count": 0}
+                cw_total = len(clear_items)
+
+                def _on_cw_item(cr: dict) -> None:
+                    cw_done["count"] += 1
+                    progress(
+                        f"[Scrape {cw_done['count']}/{cw_total}] {cr.get('status', 'unknown')} - {cr.get('url', '')}"
+                    )
+
+                c_recs = scrape_clearweb_multiple(
+                    clear_items,
+                    max_workers=threads,
+                    max_return_chars=content_chars,
+                    on_item=_on_cw_item,
+                )
                 for cr in c_recs:
                     if cr.get("status") == "ok" and cr.get("text"):
                         scraped_pages[cr["url"]] = cr["text"]

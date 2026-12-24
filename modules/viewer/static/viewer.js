@@ -71,6 +71,7 @@ class RobinViewer {
     // Tab 1: Terminal
     this.elTerminalTitle = document.getElementById("terminal-title");
     this.elTerminalPrompt = document.getElementById("terminal-prompt");
+    this.elTerminalBody = document.getElementById("terminal-body");
     this.elTerminalOutput = document.getElementById("terminal-output");
 
     // Tab 2: Reasoning
@@ -436,6 +437,9 @@ class RobinViewer {
     try {
       this.setExecutionState("RUNNING");
       this.startLiveTimer();
+      this.resetTimelineCards();
+      this.clearOutputs();
+      this.appendTerminalLog(`[INIT] Starting ${scope} investigation (${timeRange}) for: ${query}`);
       if (this.elBtnStartInvestigation) this.elBtnStartInvestigation.disabled = true;
       if (this.elBtnAbortInvestigation) this.elBtnAbortInvestigation.disabled = false;
 
@@ -475,8 +479,6 @@ class RobinViewer {
         pivots: [],
       };
 
-      this.resetTimelineCards();
-      this.clearOutputs();
       this.updateHeaderMeta(this.trace.metadata);
       this.setPlaybackStatus(`Live investigation active: ${res.run_id}`);
 
@@ -687,8 +689,11 @@ class RobinViewer {
         outputs: {},
       };
       this.trace.turns.push(newTurn);
+      this.currentStep = this.trace.turns.length - 1;
       this.updateSliderBounds();
-      this.goToStep(this.trace.turns.length - 1);
+      if (this.elTerminalPrompt) {
+        this.elTerminalPrompt.textContent = `[live] stage: ${stage}`;
+      }
       this.appendTerminalLog(`[STAGE_START] Transitioning to pipeline stage: ${stage}`);
     } else if (evType === "stage_done") {
       this.setStageState(stage, "completed");
@@ -1121,6 +1126,9 @@ class RobinViewer {
     const formatted = `[${time}] ${line}\n`;
     this.elTerminalOutput.appendChild(document.createTextNode(formatted));
     this.elTerminalOutput.scrollTop = this.elTerminalOutput.scrollHeight;
+    if (this.elTerminalBody) {
+      this.elTerminalBody.scrollTop = this.elTerminalBody.scrollHeight;
+    }
   }
 
   renderFindings(findings) {
