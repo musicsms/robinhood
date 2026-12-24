@@ -268,6 +268,35 @@ class ReasoningResponses(unittest.TestCase):
         self.assertIn("/threads/vietcombank-leak", rendered)
         self.assertIn("Customer database sample posted", rendered)
 
+    def test_generate_query_variants_parses_and_preserves_identifiers(self):
+        fake_model = mock.MagicMock()
+        with mock.patch.object(
+            llm,
+            "ChatPromptTemplate",
+            return_value=mock.MagicMock(
+                __or__=lambda self_t, other: mock.MagicMock(
+                    __or__=lambda s2, o2: mock.MagicMock(
+                        invoke=lambda vars: '["CVE-2026-1234 exploit", "lo hong CVE-2026-1234", "CVE-2026-1234 exploit"]'
+                    )
+                )
+            ),
+        ):
+            variants = llm.generate_query_variants(fake_model, "CVE-2026-1234", max_variants=4)
+        self.assertEqual(variants, ["CVE-2026-1234 exploit", "lo hong CVE-2026-1234"])
+
+    def test_flatten_scraped_annotates_published_timestamp(self):
+        scraped = {
+            "https://news.example.com/a": "Article body",
+            "https://news.example.com/b": "Other body",
+        }
+        meta = {
+            "https://news.example.com/a": {"published_at": "2026-12-20T08:00:00Z"},
+        }
+        flattened = llm._flatten_scraped(scraped, source_metadata=meta)
+        self.assertIn("[Published: 2026-12-20T08:00:00Z]", flattened)
+        self.assertIn("Article body", flattened)
+        self.assertNotIn("[Published: 2026-12-20T08:00:00Z]\nOther body", flattened)
+
 
 if __name__ == "__main__":
     unittest.main()

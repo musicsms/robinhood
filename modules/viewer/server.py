@@ -251,6 +251,9 @@ async def _run_investigation_worker(app: web.Application, collector: Investigati
     def on_token(token):
         loop.call_soon_threadsafe(collector.on_token, token)
 
+    def on_progress(msg):
+        loop.call_soon_threadsafe(collector.record_log, "info", msg)
+
     cfg = _robin_cfg(app)
     inv_dir: Path = _inv_dir(app)
 
@@ -264,14 +267,17 @@ async def _run_investigation_worker(app: web.Application, collector: Investigati
                 model=params.get("model", "") or cfg.robin_model or "deepseek-flash",
                 preset=params.get("preset", "threat_intel"),
                 custom_instructions=params.get("custom_instructions", ""),
-                max_results=int(params.get("max_results", 50)),
-                max_scrape=int(params.get("max_scrape", 10)),
-                content_chars=int(params.get("content_chars", 8000)),
-                threads=int(params.get("threads", 4)),
+                max_results=int(params.get("max_results", 100)),
+                max_scrape=int(params.get("max_scrape", 20)),
+                content_chars=int(params.get("content_chars", 12000)),
+                threads=int(params.get("threads", 8)),
                 on_stage=on_stage,
                 on_token=on_token,
+                on_progress=on_progress,
                 investigations_dir=inv_dir,
                 search_scope=params.get("search_scope") or params.get("scope") or "darkweb",
+                time_range=params.get("time_range") or "30d",
+                max_variants=int(params.get("max_variants") or 4),
                 max_iterations=int(params.get("max_iterations") or params.get("iterations") or 1),
                 save=True,
             )
@@ -347,6 +353,7 @@ async def handle_investigate(request: web.Request) -> web.Response:
         model=model,
         max_iterations=max_iterations,
     )
+    collector.metadata.time_range = str(data.get("time_range") or "30d")
     run_id = collector.run_id
     _active_collectors(app)[run_id] = collector
 

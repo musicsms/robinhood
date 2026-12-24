@@ -15,6 +15,7 @@ from prompts import (
     PIVOTS_SYSTEM_PROMPT,
     PRESET_PROMPTS,
     REFINE_SYSTEM_PROMPT,
+    REFINE_VARIANTS_SYSTEM_PROMPT,
 )
 from typing import Optional
 import logging
@@ -117,6 +118,70 @@ def refine_query(llm, user_input):
     if cleaned and not any(identifier not in cleaned for identifier in _QUERY_IDENTIFIER_RE.findall(user_input)):
         refined = cleaned
     return refined
+
+
+def _parse_json_string_list(raw: str, limit: int) -> list[str]:
+    """Defensively parse a JSON array of non-empty strings from LLM output."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text).rstrip("`").strip()
+    match = re.search(r"\[.*\]", text, re.DOTALL)
+    if match:
+        text = match.group(0)
+    try:
+        items = json.loads(text)
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    cleaned = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            val = re.sub(r"\s+", " ", item).strip()
+            key = val.lower()
+            if val and key not in seen:
+                seen.add(key)
+                cleaned.append(val)
+    return cleaned[:limit]
+
+
+def generate_query_variants(llm, user_input: str, max_variants: int = 4) -> list[str]:
+    """Generate up to `max_variants` multilingual / alias query variants.
+
+    Falls back to `[refine_query(llm, user_input)]` if the model does not
+    produce a valid JSON array, and ensures technical identifiers from
+    `user_input` are preserved in at least the primary variant.
+    """
+    max_variants = max(1, int(max_variants))
+    system_prompt = REFINE_VARIANTS_SYSTEM_PROMPT.replace("{max_variants}", str(max_variants))
+    prompt_template = ChatPromptTemplate(
+        [("system", system_prompt), ("user", "{query}")]
+    )
+    chain = prompt_template | llm | response_text
+    try:
+        raw = chain.invoke({"query": user_input})
+    except Exception as exc:
+        logging.warning("Query variant generation failed: %s", exc)
+        return []
+
+    variants = _parse_json_string_list(raw, limit=max_variants)
+    if not variants:
+        cleaned = re.sub(
+            r"^(?:Component|Analysis|Refined(?:\s+Query)?|Keywords?)[:\s]+",
+            "",
+            (raw or "").strip(),
+            flags=re.I,
+        ).strip()
+        if cleaned and "\n" not in cleaned:
+            variants = [cleaned]
+        else:
+            variants = [user_input]
+
+    identifiers = _QUERY_IDENTIFIER_RE.findall(user_input)
+    if identifiers and any(ident not in variants[0] for ident in identifiers):
+        variants[0] = user_input
+    return variants[:max_variants]
 
 
 # A range lives on one line, so in "- 3\n- 9" the bullet hyphen is not read
@@ -315,9 +380,13 @@ def _generate_final_string(results, truncate=False):
     return "\n".join(s for s in final_str)
 
 
-def generate_summary(llm, query, content, preset="threat_intel", custom_instructions=""):
+def generate_summary(llm, query, content, preset="threat_intel", custom_instructions="",
+                     source_metadata=None):
     system_prompt = PRESET_PROMPTS.get(preset, PRESET_PROMPTS["threat_intel"])
-    invoke_vars = {"query": query, "content": _flatten_scraped(content)}
+    invoke_vars = {
+        "query": query,
+        "content": _flatten_scraped(content, source_metadata=source_metadata),
+    }
     if custom_instructions and custom_instructions.strip():
         # Append as a template placeholder filled by an invoke value, so literal
         # braces the user typed in Custom Instructions aren't misread as
@@ -357,9 +426,25 @@ def _omission_note(count):
         count, "" if count == 1 else "s")
 
 
-def _flatten_scraped(scraped, char_budget=None):
+def _annotate_source_text(url: str, text: str, source_metadata: Optional[dict]) -> str:
+    """Prepend known publication timestamp metadata when available."""
+    if not source_metadata or not isinstance(source_metadata, dict):
+        return text
+    meta = source_metadata.get(url)
+    if not isinstance(meta, dict):
+        return text
+    pub = str(meta.get("published_at") or "").strip()
+    if not pub:
+        return "[Published: Unknown]\n" + text
+    return f"[Published: {pub}]\n" + text
+
+
+def _flatten_scraped(scraped, char_budget=None, source_metadata=None):
     """Render scraped pages as model input, each page inside its own fence."""
-    pages = _scraped_pages(scraped)
+    pages = [
+        (url, _annotate_source_text(url, text, source_metadata))
+        for url, text in _scraped_pages(scraped)
+    ]
     if not pages:
         return ""
     if char_budget is None:
@@ -469,24 +554,7 @@ def suggest_pivots(llm, query, content, preset="threat_intel", max_pivots=5):
         logging.warning("Pivot suggestion call failed: %s", e)
         return []
 
-    # Defensive parse: strip code fences, extract the first JSON array.
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text).rstrip("`").strip()
-    match = re.search(r"\[.*\]", text, re.DOTALL)
-    if match:
-        text = match.group(0)
-    try:
-        pivots = json.loads(text)
-    except Exception:
-        return []
-    if not isinstance(pivots, list):
-        return []
-    cleaned = []
-    for p in pivots:
-        if isinstance(p, str) and p.strip():
-            cleaned.append(p.strip())
-    return cleaned[:max_pivots]
+    return _parse_json_string_list(raw, limit=max_pivots)
 
 
 def evaluate_research_gaps(llm, query: str, content: dict, max_chars: int = 4000) -> list[str]:

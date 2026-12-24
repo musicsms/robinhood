@@ -89,6 +89,18 @@
             </div>
 
             <div class="form-group">
+              <label for="time-range-select">News Time Filter</label>
+              <select id="time-range-select">
+                <option value="1d">Last 24 Hours</option>
+                <option value="7d">Last 7 Days</option>
+                <option value="30d" selected>Last 30 Days (Default)</option>
+                <option value="90d">Last 90 Days</option>
+                <option value="1y">Last 1 Year</option>
+                <option value="all">All Time (No Filter)</option>
+              </select>
+            </div>
+
+            <div class="form-group">
               <label for="model-select">LLM Engine</label>
               <select id="model-select">
                 <option value="">Default (Server Config)</option>
@@ -111,6 +123,9 @@
           <div class="timeline-header">
             <span>Pipeline Execution Timeline</span>
             <span class="timeline-status-badge" id="timeline-progress-badge">Idle</span>
+          </div>
+          <div class="timeline-progress-bar">
+            <div class="timeline-progress-fill" id="timeline-progress-fill"></div>
           </div>
 
           <div class="stage-timeline" id="stage-timeline">
@@ -167,10 +182,10 @@
               <div class="stage-icon">🌐</div>
               <div class="stage-info">
                 <div class="stage-title-line">
-                  <span class="stage-name">Onion Deep Scraping</span>
+                  <span class="stage-name">Deep Content Scraping</span>
                   <span class="stage-badge">pending</span>
                 </div>
-                <div class="stage-desc">Extracts raw onion payloads via Tor proxy</div>
+                <div class="stage-desc">Extracts page payloads (Clearweb &amp; Tor)</div>
               </div>
             </div>
 

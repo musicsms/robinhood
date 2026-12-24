@@ -46,8 +46,10 @@ class RunMetadata(BaseModel):
     id: str
     target_query: str
     refined_query: str = ""
+    query_variants: List[str] = Field(default_factory=list)
     status: str = "IN_PROGRESS"
     search_scope: str = "darkweb"
+    time_range: str = "30d"
     preset: str = "threat_intel"
     model: str = ""
     start_time: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -76,8 +78,10 @@ def legacy_to_bundle(record: Dict[str, Any], file_id: str = "") -> TraceBundle:
         id=run_id,
         target_query=record.get("query", ""),
         refined_query=record.get("refined_query", ""),
+        query_variants=record.get("query_variants", []),
         status="COMPLETED" if record.get("status") in ("ok", "no_results") else "FAILED",
         search_scope=record.get("search_scope", "darkweb"),
+        time_range=record.get("time_range", "30d"),
         preset=record.get("preset_key") or record.get("preset") or "threat_intel",
         model=record.get("model", ""),
         start_time=record.get("timestamp", datetime.now(timezone.utc).isoformat()),

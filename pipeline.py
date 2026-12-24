@@ -16,6 +16,7 @@ from config import (
 )
 from llm import (
     filter_results,
+    generate_query_variants,
     generate_summary,
     get_llm,
     refine_query,
@@ -93,6 +94,7 @@ class Investigation:
     query: str
     status: str = STATUS_OK
     refined: str = ""
+    query_variants: List[str] = field(default_factory=list)
     results: List[dict] = field(default_factory=list)
     # What the engines did, when the search reported it: an empty result
     # list means nothing found only if an engine actually answered.
@@ -115,6 +117,7 @@ class Investigation:
     # The file `store.save_investigation` wrote, or None when it could not.
     saved_as: Optional[str] = None
     search_scope: str = "darkweb"
+    time_range: str = "30d"
     max_iterations: int = 1
     iterations_run: int = 1
     cti_records: List[dict] = field(default_factory=list)
@@ -134,6 +137,7 @@ class Investigation:
             "sources": self.filtered,
             "summary": self.summary,
             "status": self.status,
+            "query_variants": self.query_variants,
             "preset_key": self.preset,
             "custom_instructions": self.custom_instructions,
             "results_count": len(self.results),
@@ -145,6 +149,7 @@ class Investigation:
             "pivots": self.pivots,
             "finished_at": self.finished_at,
             "search_scope": self.search_scope,
+            "time_range": self.time_range,
             "max_iterations": self.max_iterations,
             "iterations_run": self.iterations_run,
             "cti_matches_count": len(self.cti_records or []),
@@ -171,6 +176,7 @@ def run_investigation(cfg: Optional[RobinConfig],
                       threads: int = DEFAULT_THREADS,
                       on_stage: Optional[Callable[[str, Investigation], None]] = None,
                       on_token: Optional[Callable[[str], None]] = None,
+                      on_progress: Optional[Callable[[str], None]] = None,
                       search_fn: Optional[Callable] = None,
                       scrape_fn: Optional[Callable] = None,
                       investigations_dir=None,
@@ -178,6 +184,8 @@ def run_investigation(cfg: Optional[RobinConfig],
                       llm_factory: Optional[Callable[[], object]] = None,
                       save: bool = True,
                       search_scope: str = "darkweb",
+                      time_range: str = "30d",
+                      max_variants: int = 4,
                       max_iterations: int = 1) -> Investigation:
     """Run one investigation start to finish and return it."""
     def build_llm():
@@ -185,6 +193,9 @@ def run_investigation(cfg: Optional[RobinConfig],
     def stage(name):
         if on_stage:
             on_stage(name, inv)
+    def progress(msg: str) -> None:
+        if on_progress:
+            on_progress(msg)
 
     search_scope = "hybrid" if search_scope in ("all", "both") else search_scope
     inv = Investigation(
@@ -199,6 +210,7 @@ def run_investigation(cfg: Optional[RobinConfig],
         threads=threads,
         started_at=_now(),
         search_scope=search_scope,
+        time_range=time_range,
         max_iterations=max_iterations,
     )
 
@@ -209,17 +221,34 @@ def run_investigation(cfg: Optional[RobinConfig],
     except Exception as exc:
         raise PipelineError("load_llm", exc) from exc
 
-    # Stage 2 - refine the query
+    # Stage 2 - refine the query & generate multilingual/alias variants
     stage("refine")
+    progress("Refining target query and generating search variants with LLM...")
     try:
         inv.refined = refine_query(llm, query)
     except Exception as exc:
         raise PipelineError("refine", exc) from exc
 
+    variants: List[str] = [inv.refined] if inv.refined else []
+    if max_variants > 1:
+        try:
+            generated = generate_query_variants(llm, query, max_variants=max_variants)
+            seen_v = {v.lower() for v in variants}
+            for v in generated:
+                if v and v.lower() not in seen_v:
+                    seen_v.add(v.lower())
+                    variants.append(v)
+        except Exception as exc:
+            logger.warning("Query variant generation failed: %s", exc)
+    inv.query_variants = variants[:max(1, int(max_variants))]
+    if len(inv.query_variants) > 1:
+        progress(f"Generated {len(inv.query_variants)} query variants: {', '.join(inv.query_variants)}")
+
     # Stage 2.5 - CTI directory lookup (when hybrid or clearweb)
     cti_results = []
     if search_fn is None and search_scope in ("hybrid", "clearweb"):
         stage("cti_lookup")
+        progress("Querying local CTI directory...")
         try:
             from modules.cti.lookup import search_cti_records
             inv.cti_records = search_cti_records(query, limit=5)
@@ -235,12 +264,14 @@ def run_investigation(cfg: Optional[RobinConfig],
                         "snippet": f"CTI Directory: {r.get('description') or ''} {r.get('extra_channels') or ''}".strip(),
                         "source": "cti_directory",
                     })
+            progress(f"CTI directory matched {len(inv.cti_records)} records ({len(cti_results)} online)")
         except Exception as exc:
             logger.warning("CTI lookup encountered error: %s", exc)
 
     # Stage 3 - search. The `+` encoding lives in the search layer, so this
     # hands over the refined query verbatim.
     stage("search")
+    progress(f"Searching sources (scope: {search_scope})...")
     try:
         if search_fn is not None:
             outcome = search_fn(inv.refined, threads)
@@ -253,24 +284,32 @@ def run_investigation(cfg: Optional[RobinConfig],
 
             # Dark Web search
             if search_scope in ("hybrid", "darkweb"):
-                try:
-                    outcome = get_search_results_detailed(inv.refined, max_workers=threads)
-                    dw_results.extend(outcome.get("results") or [])
-                    merged_stats.update(outcome.get("stats") or {})
-                except Exception as exc:
-                    if search_scope == "darkweb":
-                        raise
-                    logger.warning("Darkweb search error in %s mode: %s", search_scope, exc)
+                dw_queries = inv.query_variants[:2] if inv.query_variants else [inv.refined]
+                for dw_q in dw_queries:
+                    try:
+                        outcome = get_search_results_detailed(dw_q, max_workers=threads)
+                        dw_results.extend(outcome.get("results") or [])
+                        merged_stats.update(outcome.get("stats") or {})
+                    except Exception as exc:
+                        if search_scope == "darkweb" and dw_q == dw_queries[0]:
+                            raise
+                        logger.warning("Darkweb search error for '%s' in %s mode: %s", dw_q, search_scope, exc)
 
-            # Clear Web search
+            # Clear Web search across all generated variants
             if search_scope in ("hybrid", "clearweb"):
-                try:
-                    from modules.search.clearweb import search_clearweb
-                    cw_results = search_clearweb(query or inv.refined, max_results=max_results)
-                except Exception as exc:
-                    if search_scope == "clearweb":
-                        raise
-                    logger.warning("Clearweb search error in %s mode: %s", search_scope, exc)
+                cw_queries = list(inv.query_variants or [])
+                if query and query.lower() not in {q.lower() for q in cw_queries}:
+                    cw_queries.insert(0, query)
+                for cw_q in cw_queries:
+                    try:
+                        from modules.search.clearweb import search_clearweb
+                        cw_results.extend(
+                            search_clearweb(cw_q, max_results=max_results, time_range=time_range)
+                        )
+                    except Exception as exc:
+                        if search_scope == "clearweb" and cw_q == cw_queries[0] and not cw_results:
+                            raise
+                        logger.warning("Clearweb search error for '%s' in %s mode: %s", cw_q, search_scope, exc)
 
             # Interleave darkweb and clearweb so noisy darkweb links don't
             # crowd out clearweb before the max_results cap.
@@ -305,6 +344,7 @@ def run_investigation(cfg: Optional[RobinConfig],
 
     # Stage 4 - filter against the user's original query intent
     stage("filter")
+    progress(f"Filtering {len(inv.results)} results for relevance with LLM...")
     try:
         inv.filtered = list(filter_results(llm, query, inv.results,
                                            limit=max_scrape) or [])
@@ -312,15 +352,28 @@ def run_investigation(cfg: Optional[RobinConfig],
         raise PipelineError("filter", exc) from exc
 
     if not inv.filtered:
-        # Nothing on topic. Robin stops here on purpose rather than summarizing
-        # unrelated pages.
-        return _finish(inv, STATUS_NOTHING_RELEVANT)
+        if search_fn is None and inv.results:
+            fallback_cap = min(10, max_scrape)
+            cti_only = [r for r in inv.results if r.get("source") == "cti_directory"]
+            non_cti = [r for r in inv.results if r.get("source") != "cti_directory"]
+            inv.filtered = (cti_only + non_cti)[:fallback_cap]
+            msg = (
+                f"LLM filter returned 0 exact matches; falling back to top "
+                f"{len(inv.filtered)} candidate results for scraping."
+            )
+            logger.warning(msg)
+            progress(msg)
+        else:
+            # Nothing on topic. Robin stops here on purpose rather than summarizing
+            # unrelated pages.
+            return _finish(inv, STATUS_NOTHING_RELEVANT)
 
     if len(inv.filtered) > max_scrape:
         inv.filtered = inv.filtered[:max_scrape]
 
     # Stage 5 - scrape
     stage("scrape")
+    progress(f"Scraping {len(inv.filtered)} selected pages...")
     try:
         if scrape_fn is not None:
             inv.scraped = scrape_fn(inv.filtered, threads, content_chars) or {}
@@ -369,17 +422,21 @@ def run_investigation(cfg: Optional[RobinConfig],
     # Iterative Deepening Loop (if enabled)
     if max_iterations > 1 and inv.scraped and len(inv.scraped) > 0:
         stage("eval_gap")
+        progress(f"Evaluating intelligence gaps across {len(inv.scraped)} scraped pages...")
         try:
             from llm import evaluate_research_gaps
             gap_pivots = evaluate_research_gaps(build_llm(), query, inv.scraped)
             if gap_pivots:
                 logger.info("Deep loop identified intelligence gaps: %s", gap_pivots)
+                progress(f"Deep loop identified {len(gap_pivots)} gap pivot(s): {', '.join(gap_pivots)}")
                 for pivot_q in gap_pivots:
                     pivot_items = []
                     if search_scope in ("hybrid", "clearweb"):
                         try:
                             from modules.search.clearweb import search_clearweb
-                            pivot_items.extend(search_clearweb(pivot_q, max_results=3))
+                            pivot_items.extend(
+                                search_clearweb(pivot_q, max_results=3, time_range=time_range)
+                            )
                         except Exception as e:
                             logger.warning("Pivot clearweb search error: %s", e)
                     if search_scope in ("hybrid", "darkweb"):
@@ -409,6 +466,7 @@ def run_investigation(cfg: Optional[RobinConfig],
 
     # Stage 6 - summarize, streaming through the caller's callback
     stage("summarize")
+    progress(f"Synthesizing final intelligence report from {len(inv.scraped)} sources...")
     streamed = {"text": ""}
 
     def _emit(chunk: str) -> None:
@@ -430,9 +488,34 @@ def run_investigation(cfg: Optional[RobinConfig],
         except Exception as exc:
             logger.warning("Failed to format CTI summary: %s", exc)
 
+    source_metadata = {}
+    for item in (inv.results or []) + (inv.filtered or []):
+        if isinstance(item, dict) and item.get("link"):
+            url = item["link"]
+            if item.get("published_at") and url not in source_metadata:
+                source_metadata[url] = {
+                    "published_at": item.get("published_at", ""),
+                    "title": item.get("title", ""),
+                }
+
     try:
-        returned = generate_summary(llm, query, inv.scraped, preset=preset,
-                                    custom_instructions=summary_instructions)
+        if source_metadata:
+            returned = generate_summary(
+                llm,
+                query,
+                inv.scraped,
+                preset=preset,
+                custom_instructions=summary_instructions,
+                source_metadata=source_metadata,
+            )
+        else:
+            returned = generate_summary(
+                llm,
+                query,
+                inv.scraped,
+                preset=preset,
+                custom_instructions=summary_instructions,
+            )
     except Exception as exc:
         raise PipelineError("summarize", exc) from exc
 

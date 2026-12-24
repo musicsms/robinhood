@@ -14,6 +14,10 @@ class RobinViewer {
     this.activeRunId = null;
     this.chatHistory = [];
     this.streamingTokens = "";
+    this.liveTimerInterval = null;
+    this.runStartTime = null;
+    this.stageStartTime = null;
+    this.activeStageName = null;
 
     this.initElements();
     this.initListeners();
@@ -42,12 +46,14 @@ class RobinViewer {
     this.elQueryInput = document.getElementById("query-input");
     this.elPresetSelect = document.getElementById("preset-select");
     this.elIterationsInput = document.getElementById("iterations-input");
+    this.elTimeRangeSelect = document.getElementById("time-range-select");
     this.elModelSelect = document.getElementById("model-select");
     this.elBtnStartInvestigation = document.getElementById("btn-start-investigation");
     this.elBtnAbortInvestigation = document.getElementById("btn-abort-investigation");
 
     // Stage Timeline
     this.elTimelineProgress = document.getElementById("timeline-progress-badge");
+    this.elTimelineProgressFill = document.getElementById("timeline-progress-fill");
     this.stageCards = {
       refine: document.getElementById("stage-refine"),
       cti_lookup: document.getElementById("stage-cti_lookup"),
@@ -415,11 +421,13 @@ class RobinViewer {
     const scope = scopeEl ? scopeEl.value : "darkweb";
     const preset = this.elPresetSelect ? this.elPresetSelect.value : "threat_intel";
     const iterations = this.elIterationsInput ? parseInt(this.elIterationsInput.value, 10) : 1;
+    const timeRange = this.elTimeRangeSelect ? this.elTimeRangeSelect.value : "30d";
     const model = this.elModelSelect ? this.elModelSelect.value : "";
 
     const payload = {
       query,
       search_scope: scope,
+      time_range: timeRange,
       preset,
       max_iterations: iterations,
       model,
@@ -427,6 +435,7 @@ class RobinViewer {
 
     try {
       this.setExecutionState("RUNNING");
+      this.startLiveTimer();
       if (this.elBtnStartInvestigation) this.elBtnStartInvestigation.disabled = true;
       if (this.elBtnAbortInvestigation) this.elBtnAbortInvestigation.disabled = false;
 
@@ -439,6 +448,7 @@ class RobinViewer {
       if (!resp.ok) {
         const errData = await resp.json();
         alert(`Failed to start investigation: ${errData.error || resp.statusText}`);
+        this.stopLiveTimer();
         this.setExecutionState("FAILED");
         this.resetFormButtons();
         return;
@@ -454,6 +464,7 @@ class RobinViewer {
           target_query: query,
           status: "IN_PROGRESS",
           search_scope: scope,
+          time_range: timeRange,
           preset,
           model,
         },
@@ -662,10 +673,11 @@ class RobinViewer {
     const stage = data.stage;
 
     if (evType === "stage_start") {
+      this.activeStageName = stage;
+      this.stageStartTime = Date.now();
+      if (!this.runStartTime) this.startLiveTimer();
       this.setStageState(stage, "active");
-      if (this.elTimelineProgress) {
-        this.elTimelineProgress.textContent = `Stage: ${stage}`;
-      }
+      this.updateLiveProgressUI();
       const turnIdx = (data.data && data.data.turn_idx) || this.trace.turns.length + 1;
       const newTurn = {
         turn_idx: turnIdx,
@@ -680,6 +692,10 @@ class RobinViewer {
       this.appendTerminalLog(`[STAGE_START] Transitioning to pipeline stage: ${stage}`);
     } else if (evType === "stage_done") {
       this.setStageState(stage, "completed");
+      if (this.activeStageName === stage) {
+        this.activeStageName = null;
+      }
+      this.updateLiveProgressUI();
       const dur = (data.data && data.data.duration) || 0;
       this.appendTerminalLog(`[STAGE_DONE] Completed stage ${stage} in ${dur}s`);
     } else if (evType === "token") {
@@ -698,6 +714,9 @@ class RobinViewer {
       const msg = (data.data && data.data.message) || "";
       const lvl = (data.data && data.data.level) || "info";
       this.appendTerminalLog(`[${lvl.toUpperCase()}] ${msg}`);
+      if (this.activeStageName && msg) {
+        this.setStageSubstatus(this.activeStageName, msg);
+      }
     } else if (evType === "cti_match") {
       const match = data.data && data.data.match;
       if (match) {
@@ -717,15 +736,22 @@ class RobinViewer {
     } else if (evType === "report") {
       const summary = (data.data && data.data.summary) || "";
       const pivots = (data.data && data.data.pivots) || [];
+      const finalStatus = (data.data && data.data.status) || "COMPLETED";
       this.trace.summary = summary;
       this.trace.pivots = pivots;
-      this.renderReport(summary, pivots);
+      if (this.trace.metadata) {
+        this.trace.metadata.status = finalStatus;
+      }
+      this.stopLiveTimer();
       this.markRemainingStagesSkipped();
-      this.setExecutionState((data.data && data.data.status) || "COMPLETED");
+      this.updateLiveProgressUI(finalStatus);
+      this.renderReport(summary, pivots, finalStatus);
+      this.setExecutionState(finalStatus);
       this.resetFormButtons();
       this.fetchRuns();
     } else if (evType === "error") {
       const err = (data.data && data.data.error) || "Pipeline error";
+      this.stopLiveTimer();
       this.appendTerminalLog(`[ERROR] ${err}`);
       this.setExecutionState("FAILED");
       this.resetFormButtons();
@@ -755,15 +781,17 @@ class RobinViewer {
       if (t.stage) stagesInTrace.add(t.stage);
     });
     stagesInTrace.forEach((s) => this.setStageState(s, "completed"));
-    if (meta.status && meta.status !== "RUNNING") {
+    if (meta.status && meta.status !== "RUNNING" && meta.status !== "IN_PROGRESS") {
+      this.stopLiveTimer();
       this.markRemainingStagesSkipped();
+      this.updateLiveProgressUI(meta.status);
     }
 
     // Render findings
     this.renderFindings(bundle.findings || []);
 
     // Render report
-    this.renderReport(bundle.summary || "", bundle.pivots || []);
+    this.renderReport(bundle.summary || "", bundle.pivots || [], meta.status);
 
     // Update Raw JSON
     if (this.elRawJson) {
@@ -821,8 +849,17 @@ class RobinViewer {
         card.className = "stage-card";
         const badge = card.querySelector(".stage-badge");
         if (badge) badge.textContent = "pending";
+        const sub = card.querySelector(".stage-substatus");
+        if (sub) sub.remove();
       }
     });
+    if (this.elTimelineProgressFill) {
+      this.elTimelineProgressFill.style.width = "0%";
+      this.elTimelineProgressFill.classList.remove("running");
+    }
+    if (this.elTimelineProgress) {
+      this.elTimelineProgress.textContent = "Idle";
+    }
   }
 
   setStageState(stageName, state) {
@@ -834,16 +871,106 @@ class RobinViewer {
 
     if (state === "active") {
       card.classList.add("active");
-      if (badge) badge.textContent = "running";
+      if (badge) {
+        badge.innerHTML = '<span class="stage-spinner"></span> running';
+      }
     } else if (state === "completed") {
       card.classList.add("completed");
       if (badge) badge.textContent = "done";
+      const sub = card.querySelector(".stage-substatus");
+      if (sub) sub.remove();
     } else if (state === "error") {
       card.classList.add("error");
       if (badge) badge.textContent = "error";
     } else if (state === "skipped") {
       card.classList.add("skipped");
       if (badge) badge.textContent = "skipped";
+      const sub = card.querySelector(".stage-substatus");
+      if (sub) sub.remove();
+    }
+  }
+
+  setStageSubstatus(stageName, text) {
+    const card = this.stageCards[stageName];
+    if (!card) return;
+    const info = card.querySelector(".stage-info");
+    if (!info) return;
+    let sub = card.querySelector(".stage-substatus");
+    if (!sub) {
+      sub = document.createElement("div");
+      sub.className = "stage-substatus";
+      info.appendChild(sub);
+    }
+    sub.textContent = text;
+    sub.title = text;
+  }
+
+  startLiveTimer() {
+    this.stopLiveTimer();
+    this.runStartTime = Date.now();
+    this.stageStartTime = Date.now();
+    this.liveTimerInterval = setInterval(() => {
+      this.updateLiveProgressUI();
+    }, 1000);
+  }
+
+  stopLiveTimer() {
+    if (this.liveTimerInterval) {
+      clearInterval(this.liveTimerInterval);
+      this.liveTimerInterval = null;
+    }
+    this.runStartTime = null;
+    this.stageStartTime = null;
+    this.activeStageName = null;
+  }
+
+  updateLiveProgressUI(finalStatus = null) {
+    const stageOrder = ["refine", "cti_lookup", "search", "filter", "scrape", "eval_gap", "summarize"];
+    const total = stageOrder.length;
+    let completedCount = 0;
+    let activeIdx = -1;
+
+    stageOrder.forEach((name, idx) => {
+      const card = this.stageCards[name];
+      if (!card) return;
+      if (card.classList.contains("completed") || card.classList.contains("skipped")) {
+        completedCount += 1;
+      } else if (card.classList.contains("active")) {
+        activeIdx = idx;
+      }
+    });
+
+    if (this.runStartTime && this.elRunDuration) {
+      const totalElapsed = Math.floor((Date.now() - this.runStartTime) / 1000);
+      this.elRunDuration.textContent = `${totalElapsed}s`;
+    }
+
+    if (this.activeStageName && this.stageStartTime) {
+      const stageElapsed = Math.floor((Date.now() - this.stageStartTime) / 1000);
+      const activeCard = this.stageCards[this.activeStageName];
+      if (activeCard && activeCard.classList.contains("active")) {
+        const badge = activeCard.querySelector(".stage-badge");
+        if (badge) {
+          badge.innerHTML = `<span class="stage-spinner"></span> running · ${stageElapsed}s`;
+        }
+      }
+      if (this.elTimelineProgress) {
+        const stepNum = activeIdx >= 0 ? activeIdx + 1 : Math.min(total, completedCount + 1);
+        this.elTimelineProgress.textContent = `Step ${stepNum}/${total}: ${this.activeStageName} (${stageElapsed}s)`;
+      }
+      if (this.elTimelineProgressFill) {
+        const pct = Math.min(95, Math.round(((completedCount + 0.5) / total) * 100));
+        this.elTimelineProgressFill.style.width = `${pct}%`;
+        this.elTimelineProgressFill.classList.add("running");
+      }
+    } else if (finalStatus) {
+      if (this.elTimelineProgress) {
+        this.elTimelineProgress.textContent = `${finalStatus} (${completedCount}/${total})`;
+      }
+      if (this.elTimelineProgressFill) {
+        this.elTimelineProgressFill.style.width = "100%";
+        this.elTimelineProgressFill.classList.remove("running");
+      }
     }
   }
 
@@ -1005,8 +1132,23 @@ class RobinViewer {
       return;
     }
 
-    findings.forEach((f) => this.addFindingCard(f));
+    const sorted = [...findings].sort((a, b) => {
+      const ta = a.published_at ? Date.parse(a.published_at) || 0 : 0;
+      const tb = b.published_at ? Date.parse(b.published_at) || 0 : 0;
+      return tb - ta;
+    });
+
+    sorted.forEach((f) => this.addFindingCard(f));
     this.updateStats();
+  }
+
+  formatFindingTime(raw) {
+    if (!raw) return "";
+    const ms = Date.parse(raw);
+    if (Number.isNaN(ms)) return raw;
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   addFindingCard(finding) {
@@ -1023,7 +1165,18 @@ class RobinViewer {
     const rawLink = (finding.link || "").trim();
     const linkHref = /^(https?:\/\/|#)/i.test(rawLink) ? rawLink : "#";
     const src = finding.source || "web";
+    const engine = finding.engine || "";
+    const timeStr = this.formatFindingTime(finding.published_at || "");
     const snippet = finding.snippet || finding.description || "";
+
+    const metaParts = [];
+    if (timeStr) {
+      metaParts.push(`<span class="finding-time">🕒 ${this.escapeHtml(timeStr)}</span>`);
+    }
+    if (engine) {
+      metaParts.push(`<span class="finding-engine">${this.escapeHtml(engine)}</span>`);
+    }
+    const metaHtml = metaParts.length > 0 ? `<div class="finding-meta">${metaParts.join("")}</div>` : "";
 
     card.innerHTML = `
       <div class="finding-header">
@@ -1031,6 +1184,7 @@ class RobinViewer {
         <span class="finding-source">${this.escapeHtml(src)}</span>
       </div>
       <div class="finding-snippet">${this.escapeHtml(snippet)}</div>
+      ${metaHtml}
     `;
 
     this.elFindingsList.appendChild(card);
@@ -1051,12 +1205,24 @@ class RobinViewer {
     }
   }
 
-  renderReport(summary, pivots) {
+  renderReport(summary, pivots, status = null) {
     if (this.elReportBody) {
       if (summary) {
         this.elReportBody.innerHTML = this.renderMarkdown(summary);
       } else {
-        this.elReportBody.innerHTML = '<p class="empty-state">No report available for this trace.</p>';
+        const meta = (this.trace && this.trace.metadata) || {};
+        const effectiveStatus = status || meta.status || "";
+        const resCount = meta.results_count || (this.trace && this.trace.findings && this.trace.findings.length) || 0;
+        const scrapedCount = meta.scraped_count || 0;
+        if (effectiveStatus === "NO_RESULTS") {
+          this.elReportBody.innerHTML = `<div class="empty-state-banner"><strong>Investigation ended early (NO_RESULTS)</strong><br>Collected <strong>${resCount}</strong> candidate sources, scraped <strong>${scrapedCount}</strong> pages, but no readable/relevant content remained to synthesize a report. Check <em>Terminal &amp; Logs</em> or <em>CTI &amp; Findings</em> for details.</div>`;
+        } else if (effectiveStatus === "ABORTED") {
+          this.elReportBody.innerHTML = `<div class="empty-state-banner"><strong>Investigation aborted</strong><br>The run was stopped before generating the final report.</div>`;
+        } else if (effectiveStatus === "FAILED") {
+          this.elReportBody.innerHTML = `<div class="empty-state-banner"><strong>Investigation failed</strong><br>An error occurred during execution. Check <em>Terminal &amp; Logs</em> for the exact error message.</div>`;
+        } else {
+          this.elReportBody.innerHTML = '<p class="empty-state">No report available for this trace.</p>';
+        }
       }
     }
 
